@@ -2,11 +2,21 @@
 
 WebTickr is a macOS desktop ticker for website traffic. The tile shows Today and All Time in a row for each site. Move it by the header and resize it from its edges and corners. Settings lets you adjust Liquid Glass, opacity, type, colors, and the movement and resize locks.
 
+[**Download WebTickr for Mac (DMG)**](https://github.com/RFO2/WebTickr/releases/download/v1.0.0-preview.3/WebTickr-1.0-build-3-Preview.dmg)
+
+## Screenshots
+
+The desktop tile and website settings show fictional `.example` websites with sample visit counts.
+
+![WebTickr desktop tile with Today and All Time visits for five sample websites](docs/images/desktop-tile.png)
+
+![WebTickr settings for adding, enabling, and reordering websites](docs/images/website-settings.png)
+
 ## Install
 
-Download the DMG from [Releases](https://github.com/RFO2/WebTickr/releases), open it, and drag WebTickr into Applications. The universal build supports Apple silicon and supported Intel Macs on macOS 26 or later.
+Open the downloaded DMG and drag WebTickr into Applications. See [Releases](https://github.com/RFO2/WebTickr/releases) for release notes and checksums. The universal build supports Apple silicon and supported Intel Macs on macOS 26 or later.
 
-Preview builds are locally signed for testing. A downloadable build that opens under standard Gatekeeper settings requires Developer ID signing and Apple notarization.
+This preview is ad hoc signed and has yet to be notarized by Apple. macOS Gatekeeper may block the first launch.
 
 ## Connect analytics
 
