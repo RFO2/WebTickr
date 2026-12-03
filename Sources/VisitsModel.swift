@@ -242,11 +242,40 @@ enum SiteDetector {
 
 // MARK: - Live Visits Model
 
+enum RefreshInterval: Int, CaseIterable {
+    case oneMinute = 60
+    case fiveMinutes = 300
+    case fifteenMinutes = 900
+    case thirtyMinutes = 1800
+    case hourly = 3600
+    case daily = 86400
+    case weekly = 604800
+
+    var label: String {
+        switch self {
+        case .oneMinute: "1 minute"
+        case .fiveMinutes: "5 minutes"
+        case .fifteenMinutes: "15 minutes"
+        case .thirtyMinutes: "30 minutes"
+        case .hourly: "Hourly"
+        case .daily: "24 hours"
+        case .weekly: "Weekly"
+        }
+    }
+}
+
 @MainActor final class VisitsModel: ObservableObject {
     @Published private(set) var snapshot: Snapshot?
     @Published private(set) var status = "Connecting"
+    @Published var refreshInterval: RefreshInterval {
+        didSet {
+            UserDefaults.standard.set(refreshInterval.rawValue, forKey: Self.refreshIntervalKey)
+            scheduleRefresh()
+        }
+    }
     let siteStore: SiteStore
 
+    private static let refreshIntervalKey = "WebTickrRefreshInterval"
     private var lastFetched: Snapshot?
     private var refreshing = false
     private var timer: Timer?
@@ -258,6 +287,8 @@ enum SiteDetector {
 
     init(siteStore: SiteStore) {
         self.siteStore = siteStore
+        refreshInterval = RefreshInterval(rawValue: UserDefaults.standard.integer(forKey: Self.refreshIntervalKey))
+            ?? .fiveMinutes
         self.sitesObserver = siteStore.$sites.dropFirst().sink { [weak self] _ in
             self?.refresh()
         }
@@ -273,7 +304,12 @@ enum SiteDetector {
             }
         }
         refresh()
-        timer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
+        scheduleRefresh()
+    }
+
+    private func scheduleRefresh() {
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: TimeInterval(refreshInterval.rawValue), repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
     }

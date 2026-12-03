@@ -252,6 +252,13 @@ struct SettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
+                Picker("Auto-refresh", selection: $model.refreshInterval) {
+                    ForEach(RefreshInterval.allCases, id: \.self) { interval in
+                        Text(interval.label).tag(interval)
+                    }
+                }
+                .pickerStyle(.menu)
+                .fixedSize()
                 Button("Refresh Now") { model.refresh() }
             }
         }
