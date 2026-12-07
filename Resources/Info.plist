@@ -4,5 +4,24 @@
 <dict>
     <key>CFBundleIconFile</key>
     <string>WebTickr.icns</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeRole</key>
+            <string>Editor</string>
+            <key>CFBundleURLName</key>
+            <string>com.ryansito.webtickr.oauth</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>webtickr</string>
+            </array>
+        </dict>
+    </array>
+    <key>WebTickrCloudflareOAuthClientID</key>
+    <string></string>
+    <key>WebTickrCloudflareOAuthScopes</key>
+    <string>account.read analytics.read offline_access</string>
+    <key>WebTickrGoogleOAuthClientID</key>
+    <string></string>
 </dict>
 </plist>

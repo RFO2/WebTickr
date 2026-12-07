@@ -1,8 +1,15 @@
 import AuthenticationServices
 import CryptoKit
+import ServiceManagement
 import SwiftUI
 
 // MARK: - Native macOS Google PKCE Sign-In Helper
+
+struct GoogleOAuthTokens: Sendable {
+    let accessToken: String
+    let refreshToken: String?
+    let expiresIn: Int?
+}
 
 @MainActor final class GoogleSignInCoordinator: NSObject, ASWebAuthenticationPresentationContextProviding {
     private var session: ASWebAuthenticationSession?
@@ -11,7 +18,7 @@ import SwiftUI
         NSApp.keyWindow ?? NSApp.windows.first ?? ASPresentationAnchor()
     }
 
-    func signIn(clientID: String) async throws -> String {
+    func signIn(clientID: String) async throws -> GoogleOAuthTokens {
         let trimmed = clientID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw NSError(domain: "WebTickrAuth", code: 1,
@@ -86,13 +93,139 @@ import SwiftUI
         ]
         tokenReq.httpBody = bodyComps.percentEncodedQuery?.data(using: .utf8)
 
-        let (data, resp) = try await URLSession.shared.data(for: tokenReq)
+        let (data, resp) = try await Analytics.secureSession.data(for: tokenReq)
         guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
             throw NSError(domain: "WebTickrAuth", code: 5, userInfo: [NSLocalizedDescriptionKey: "Token exchange failed. Verify your Google OAuth Client ID."])
         }
-        struct TokenResponse: Decodable { let access_token: String }
+        struct TokenResponse: Decodable {
+            let access_token: String
+            let refresh_token: String?
+            let expires_in: Int?
+        }
         let decoded = try JSONDecoder().decode(TokenResponse.self, from: data)
-        return decoded.access_token
+        return GoogleOAuthTokens(
+            accessToken: decoded.access_token,
+            refreshToken: decoded.refresh_token,
+            expiresIn: decoded.expires_in
+        )
+    }
+}
+
+// MARK: - Native macOS Cloudflare Public OAuth 2.0 + PKCE Helper
+
+struct CloudflareOAuthTokens: Sendable {
+    let accessToken: String
+    let refreshToken: String?
+    let expiresIn: Int?
+}
+
+@MainActor final class CloudflareSignInCoordinator: NSObject, ASWebAuthenticationPresentationContextProviding {
+    private var session: ASWebAuthenticationSession?
+
+    func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
+        NSApp.keyWindow ?? NSApp.windows.first ?? ASPresentationAnchor()
+    }
+
+    func signIn(clientID: String, scopes: String) async throws -> CloudflareOAuthTokens {
+        let trimmed = clientID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw NSError(domain: "WebTickrAuth", code: 10,
+                          userInfo: [NSLocalizedDescriptionKey: "Configure WebTickrCloudflareOAuthClientID in Info.plist (or enter a Client ID / token below)."])
+        }
+
+        // Generate PKCE verifier + SHA-256 challenge + CSRF state
+        func randomURLSafeString(byteCount: Int) -> String {
+            var bytes = [UInt8](repeating: 0, count: byteCount)
+            _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+            return Data(bytes).base64EncodedString()
+                .replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_")
+                .replacingOccurrences(of: "=", with: "")
+        }
+
+        let verifier = randomURLSafeString(byteCount: 32)
+        let state = randomURLSafeString(byteCount: 24)
+        let challengeData = Data(SHA256.hash(data: Data(verifier.utf8)))
+        let challenge = challengeData.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+
+        let scheme = "webtickr"
+        let redirectURI = "\(scheme)://oauth/cloudflare"
+        let effectiveScopes = scopes.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var comps = URLComponents(string: "https://dash.cloudflare.com/oauth2/auth")!
+        comps.queryItems = [
+            URLQueryItem(name: "client_id", value: trimmed),
+            URLQueryItem(name: "redirect_uri", value: redirectURI),
+            URLQueryItem(name: "response_type", value: "code"),
+            URLQueryItem(name: "scope", value: effectiveScopes.isEmpty ? "account.read analytics.read offline_access" : effectiveScopes),
+            URLQueryItem(name: "code_challenge", value: challenge),
+            URLQueryItem(name: "code_challenge_method", value: "S256"),
+            URLQueryItem(name: "state", value: state)
+        ]
+
+        guard let authURL = comps.url else {
+            throw NSError(domain: "WebTickrAuth", code: 11, userInfo: [NSLocalizedDescriptionKey: "Invalid Cloudflare OAuth URL."])
+        }
+
+        let callbackURL: URL = try await withCheckedThrowingContinuation { cont in
+            let webSession = ASWebAuthenticationSession(url: authURL, callbackURLScheme: scheme) { url, error in
+                if let error {
+                    cont.resume(throwing: error)
+                } else if let url {
+                    cont.resume(returning: url)
+                } else {
+                    cont.resume(throwing: NSError(domain: "WebTickrAuth", code: 12, userInfo: [NSLocalizedDescriptionKey: "Cloudflare sign-in was cancelled."]))
+                }
+            }
+            webSession.presentationContextProvider = self
+            webSession.prefersEphemeralWebBrowserSession = false
+            self.session = webSession
+            webSession.start()
+        }
+
+        let queryItems = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        guard queryItems.first(where: { $0.name == "state" })?.value == state else {
+            throw NSError(domain: "WebTickrAuth", code: 13, userInfo: [NSLocalizedDescriptionKey: "Cloudflare OAuth state mismatch. Please try again."])
+        }
+        guard let code = queryItems.first(where: { $0.name == "code" })?.value else {
+            let errDesc = queryItems.first(where: { $0.name == "error_description" })?.value
+                ?? queryItems.first(where: { $0.name == "error" })?.value
+                ?? "Cloudflare did not return an authorization code."
+            throw NSError(domain: "WebTickrAuth", code: 14, userInfo: [NSLocalizedDescriptionKey: errDesc])
+        }
+
+        // Exchange PKCE authorization code for access + refresh tokens
+        var tokenReq = URLRequest(url: URL(string: "https://dash.cloudflare.com/oauth2/token")!, timeoutInterval: 12)
+        tokenReq.httpMethod = "POST"
+        tokenReq.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        var bodyComps = URLComponents()
+        bodyComps.queryItems = [
+            URLQueryItem(name: "client_id", value: trimmed),
+            URLQueryItem(name: "code", value: code),
+            URLQueryItem(name: "code_verifier", value: verifier),
+            URLQueryItem(name: "grant_type", value: "authorization_code"),
+            URLQueryItem(name: "redirect_uri", value: redirectURI)
+        ]
+        tokenReq.httpBody = bodyComps.percentEncodedQuery?.data(using: .utf8)
+
+        let (data, resp) = try await Analytics.secureSession.data(for: tokenReq)
+        guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
+            throw NSError(domain: "WebTickrAuth", code: 15, userInfo: [NSLocalizedDescriptionKey: "Cloudflare token exchange failed. Verify your Client ID and redirect URI (webtickr://oauth/cloudflare)."])
+        }
+        struct TokenResponse: Decodable {
+            let access_token: String
+            let refresh_token: String?
+            let expires_in: Int?
+        }
+        let decoded = try JSONDecoder().decode(TokenResponse.self, from: data)
+        return CloudflareOAuthTokens(
+            accessToken: decoded.access_token,
+            refreshToken: decoded.refresh_token,
+            expiresIn: decoded.expires_in
+        )
     }
 }
 
@@ -109,9 +242,12 @@ struct SettingsView: View {
 
     // Connections tab state
     @State private var cfConnected = Analytics.hasCloudflareToken()
+    @State private var cfClientID = Analytics.cloudflareClientID()
     @State private var cfTokenInput = ""
     @State private var cfBusy = false
     @State private var cfMessage: String?
+    @State private var showAdvancedCF = false
+    @State private var cloudflareAuth = CloudflareSignInCoordinator()
 
     @State private var gaConnected = Analytics.hasGoogleToken()
     @State private var gaClientID = Analytics.googleClientID()
@@ -120,6 +256,7 @@ struct SettingsView: View {
     @State private var gaMessage: String?
     @State private var showAdvancedGA = false
     @State private var googleAuth = GoogleSignInCoordinator()
+    @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
 
     enum SettingsTab: Hashable {
         case websites, connections, appearance
@@ -280,32 +417,29 @@ struct SettingsView: View {
                         Spacer()
                         statusBadge(connected: cfConnected)
                     }
-                    Text("Use a read-only Cloudflare API token (**Account Analytics: Read** + **Account Settings: Read**). Signing in automatically finds your Account ID and verifies every site you own.")
+                    Text("Connect with Cloudflare OAuth for read-only Web Analytics access. Automatically discovers your Account ID and every website you own.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
-                    HStack(spacing: 8) {
-                        SecureField(cfConnected ? "Saved in Keychain — paste to replace token" : "Paste Cloudflare read-only API token", text: $cfTokenInput)
-                            .textFieldStyle(.roundedBorder)
+                    HStack(spacing: 10) {
                         Button {
-                            connectCloudflare()
+                            signInWithCloudflare()
                         } label: {
                             if cfBusy {
-                                ProgressView().controlSize(.small).frame(width: 112)
+                                ProgressView().controlSize(.small).frame(width: 152)
                             } else {
-                                Text(cfConnected ? "Update & Verify" : "Sign In & Verify").frame(width: 112)
+                                Label(cfConnected ? "Reconnect Cloudflare" : "Connect Cloudflare", systemImage: "cloud.fill")
+                                    .frame(width: 152)
                             }
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(cfBusy || cfTokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
+                        .disabled(cfBusy)
 
-                    HStack {
-                        Button("Create Read-Only Token ↗") {
-                            NSWorkspace.shared.open(Analytics.settingsPage)
+                        Button(showAdvancedCF ? "Hide Setup Options" : "Client ID / Token…") {
+                            withAnimation(.easeInOut(duration: 0.18)) { showAdvancedCF.toggle() }
                         }
-                        .buttonStyle(.link)
-                        .font(.caption)
+                        .buttonStyle(.bordered)
+
                         Spacer()
                         if cfConnected {
                             Button("Sign Out", role: .destructive) {
@@ -316,6 +450,39 @@ struct SettingsView: View {
                             .buttonStyle(.borderless)
                             .font(.caption)
                         }
+                    }
+
+                    if showAdvancedCF {
+                        VStack(alignment: .leading, spacing: 8) {
+                            TextField("Cloudflare OAuth Client ID (bundled in Info.plist for public release)", text: $cfClientID)
+                                .textFieldStyle(.roundedBorder)
+                                .onChange(of: cfClientID) { _, val in Analytics.saveCloudflareClientID(val) }
+
+                            HStack(spacing: 8) {
+                                SecureField("Or paste a read-only Cloudflare API token", text: $cfTokenInput)
+                                    .textFieldStyle(.roundedBorder)
+                                Button("Save Token") {
+                                    connectCloudflare()
+                                }
+                                .disabled(cfBusy || cfTokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            }
+
+                            HStack(spacing: 12) {
+                                Button("Create Pre-Filled Token ↗") {
+                                    NSWorkspace.shared.open(Analytics.cloudflareQuickTokenURL)
+                                }
+                                .buttonStyle(.link)
+                                .font(.caption)
+
+                                Button("Paste & Connect") {
+                                    pasteAndConnectCloudflare()
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(cfBusy)
+                            }
+                        }
+                        .padding(.top, 4)
                     }
 
                     if let cfMessage {
@@ -427,6 +594,46 @@ struct SettingsView: View {
         .background((connected ? Color.green : Color.secondary).opacity(0.14), in: Capsule())
     }
 
+    private func signInWithCloudflare() {
+        cfBusy = true
+        cfMessage = nil
+        let effectiveClientID = cfClientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? Analytics.cloudflareClientID()
+            : cfClientID
+        if effectiveClientID.isEmpty {
+            showAdvancedCF = true
+        }
+        Task {
+            defer { cfBusy = false }
+            do {
+                let tokens = try await cloudflareAuth.signIn(clientID: effectiveClientID, scopes: Analytics.cloudflareScopes())
+                let sites = try await Analytics.discoverCloudflareSites(token: tokens.accessToken)
+                guard Analytics.saveCloudflareTokens(accessToken: tokens.accessToken, refreshToken: tokens.refreshToken, expiresIn: tokens.expiresIn) else {
+                    cfMessage = "Couldn't save Cloudflare session to Keychain."
+                    return
+                }
+                cfConnected = true
+                showAdvancedCF = false
+                let namedSites = sites.filter { !$0.host.isEmpty }
+                cfMessage = "Connected: verified \(namedSites.count) Cloudflare site\(namedSites.count == 1 ? "" : "s")."
+                model.refresh()
+            } catch {
+                cfMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func pasteAndConnectCloudflare() {
+        let pasted = (NSPasteboard.general.string(forType: .string) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !pasted.isEmpty else {
+            cfMessage = "Clipboard is empty. Copy your Cloudflare token first."
+            return
+        }
+        cfTokenInput = pasted
+        connectCloudflare()
+    }
+
     private func connectCloudflare() {
         let token = cfTokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !token.isEmpty else { return }
@@ -443,7 +650,7 @@ struct SettingsView: View {
                 cfConnected = true
                 cfTokenInput = ""
                 let namedSites = sites.filter { !$0.host.isEmpty }
-                cfMessage = "Connected — verified \(namedSites.count) Cloudflare site\(namedSites.count == 1 ? "" : "s")."
+                cfMessage = "Connected: verified \(namedSites.count) Cloudflare site\(namedSites.count == 1 ? "" : "s")."
                 model.refresh()
             } catch {
                 cfMessage = error.localizedDescription
@@ -454,20 +661,23 @@ struct SettingsView: View {
     private func signInWithGoogle() {
         gaBusy = true
         gaMessage = nil
-        if gaClientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        let effectiveClientID = gaClientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? Analytics.googleClientID()
+            : gaClientID
+        if effectiveClientID.isEmpty {
             showAdvancedGA = true
         }
         Task {
             defer { gaBusy = false }
             do {
-                let token = try await googleAuth.signIn(clientID: gaClientID)
-                let props = try await Analytics.discoverGA4Properties(accessToken: token)
-                guard Analytics.saveGoogleToken(token) else {
+                let tokens = try await googleAuth.signIn(clientID: effectiveClientID)
+                let props = try await Analytics.discoverGA4Properties(accessToken: tokens.accessToken)
+                guard Analytics.saveGoogleTokens(accessToken: tokens.accessToken, refreshToken: tokens.refreshToken, expiresIn: tokens.expiresIn) else {
                     gaMessage = "Couldn't save Google token to Keychain."
                     return
                 }
                 gaConnected = true
-                gaMessage = "Connected — verified \(props.count) Google Analytics propert\(props.count == 1 ? "y" : "ies")."
+                gaMessage = "Connected: verified \(props.count) Google Analytics propert\(props.count == 1 ? "y" : "ies")."
                 model.refresh()
             } catch {
                 gaMessage = error.localizedDescription
@@ -503,6 +713,28 @@ struct SettingsView: View {
     private var appearanceTab: some View {
         HStack(alignment: .top, spacing: 0) {
             Form {
+                Section("Quick Apple Presets") {
+                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                        ForEach(TilePreset.allCases) { preset in
+                            Button {
+                                preferences.settings.apply(preset)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Circle()
+                                        .fill(preset.background.color)
+                                        .overlay(Circle().stroke(preset.foreground.color.opacity(0.4), lineWidth: 1))
+                                        .frame(width: 12, height: 12)
+                                    Text(preset.rawValue)
+                                        .font(.caption.weight(.semibold))
+                                        .lineLimit(1)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                }
                 Section("Appearance") {
                     Toggle("Liquid Glass", isOn: $preferences.settings.glass)
                         .toggleStyle(.switch)
@@ -527,11 +759,37 @@ struct SettingsView: View {
                     ColorPicker("Background color", selection: color(\.background), supportsOpacity: false)
                     ColorPicker("Text color", selection: color(\.foreground), supportsOpacity: false)
                 }
-                Section("Desktop Tile") {
+                Section("Desktop Tile, Dock & Menu Bar") {
                     Toggle("Lock position", isOn: $preferences.settings.locked)
                         .toggleStyle(.switch)
                     Toggle("Lock resizing", isOn: $preferences.settings.resizingLocked)
                         .toggleStyle(.switch)
+                    Toggle("Hide Dock icon (menu bar only)", isOn: $preferences.settings.hideDockIcon)
+                        .toggleStyle(.switch)
+                    Toggle("Show today's count in menu bar", isOn: $preferences.settings.showMenuBarCount)
+                        .toggleStyle(.switch)
+                    Toggle("Launch WebTickr at login", isOn: Binding(
+                        get: { launchAtLogin },
+                        set: { enabled in
+                            do {
+                                if enabled {
+                                    try SMAppService.mainApp.register()
+                                } else {
+                                    try SMAppService.mainApp.unregister()
+                                }
+                                launchAtLogin = SMAppService.mainApp.status == .enabled
+                            } catch {
+                                launchAtLogin = SMAppService.mainApp.status == .enabled
+                            }
+                        }
+                    ))
+                    .toggleStyle(.switch)
+                    Picker("Refresh every", selection: $preferences.settings.refreshIntervalSeconds) {
+                        Text("1 minute").tag(60)
+                        Text("5 minutes").tag(300)
+                        Text("15 minutes").tag(900)
+                        Text("30 minutes").tag(1800)
+                    }
                 }
             }
             .formStyle(.grouped)

@@ -67,8 +67,29 @@ enum AnalyticsError: LocalizedError {
 
 struct Analytics {
     static let settingsPage = URL(string: "https://dash.cloudflare.com/profile/api-tokens")!
+    static let cloudflareQuickTokenURL: URL = {
+        var comps = URLComponents(string: "https://dash.cloudflare.com/profile/api-tokens")!
+        let permissions = #"[{"key":"account_analytics","type":"read"},{"key":"account_settings","type":"read"}]"#
+        comps.queryItems = [
+            URLQueryItem(name: "permissionGroupKeys", value: permissions),
+            URLQueryItem(name: "accountId", value: "*"),
+            URLQueryItem(name: "name", value: "WebTickr Read-Only")
+        ]
+        return comps.url ?? settingsPage
+    }()
     static let dashboard = URL(string: "https://dash.cloudflare.com/?to=/:account/web-analytics")!
     static let ga4Dashboard = URL(string: "https://analytics.google.com/")!
+
+    /// Ephemeral URLSession so authenticated Cloudflare/GA4 responses and Bearer headers are never written to disk URLCache.
+    static let secureSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 25
+        return URLSession(configuration: config)
+    }()
 
     static var calendar: Calendar {
         var calendar = Calendar(identifier: .gregorian)
@@ -84,34 +105,161 @@ struct Analytics {
         kSecAttrAccount as String: "analytics"
     ] }
 
+    private static var cfRefreshCredential: [String: Any] { [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: "Website Visits Cloudflare",
+        kSecAttrAccount as String: "analytics_refresh_token"
+    ] }
+
     private static var gaCredential: [String: Any] { [
         kSecClass as String: kSecClassGenericPassword,
         kSecAttrService as String: "WebTickr Google Analytics",
         kSecAttrAccount as String: "ga4_access_token"
     ] }
 
+    private static var gaRefreshCredential: [String: Any] { [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: "WebTickr Google Analytics",
+        kSecAttrAccount as String: "ga4_refresh_token"
+    ] }
+
+    private static let cfExpiresAtKey = "WebTickrCloudflareTokenExpiresAt"
+    private static let gaExpiresAtKey = "WebTickrGoogleTokenExpiresAt"
+
     static func saveToken(_ token: String) -> Bool {
-        saveSecret(token, query: cfCredential)
+        saveCloudflareTokens(accessToken: token, refreshToken: nil, expiresIn: nil)
+    }
+
+    static func saveCloudflareTokens(accessToken: String, refreshToken: String?, expiresIn: Int?) -> Bool {
+        guard saveSecret(accessToken, query: cfCredential) else { return false }
+        if let refreshToken, !refreshToken.isEmpty {
+            _ = saveSecret(refreshToken, query: cfRefreshCredential)
+        }
+        if let expiresIn, expiresIn > 0 {
+            let expiry = Date().addingTimeInterval(TimeInterval(max(60, expiresIn - 120)))
+            UserDefaults.standard.set(expiry.timeIntervalSince1970, forKey: cfExpiresAtKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: cfExpiresAtKey)
+        }
+        return true
     }
 
     static func hasCloudflareToken() -> Bool {
-        readSecret(query: cfCredential) != nil
+        readSecret(query: cfCredential) != nil || readSecret(query: cfRefreshCredential) != nil
+    }
+
+    static func hasCloudflareRefreshToken() -> Bool {
+        readSecret(query: cfRefreshCredential) != nil
     }
 
     static func clearCloudflareToken() {
         SecItemDelete(cfCredential as CFDictionary)
+        SecItemDelete(cfRefreshCredential as CFDictionary)
+        UserDefaults.standard.removeObject(forKey: cfExpiresAtKey)
+    }
+
+    static func saveCloudflareClientID(_ clientID: String) {
+        UserDefaults.standard.set(clientID.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "WebTickrCloudflareOAuthClientID")
+    }
+
+    static func cloudflareClientID() -> String {
+        let stored = (UserDefaults.standard.string(forKey: "WebTickrCloudflareOAuthClientID") ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !stored.isEmpty { return stored }
+        return (Bundle.main.object(forInfoDictionaryKey: "WebTickrCloudflareOAuthClientID") as? String ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func saveCloudflareScopes(_ scopes: String) {
+        UserDefaults.standard.set(scopes.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "WebTickrCloudflareOAuthScopes")
+    }
+
+    static func cloudflareScopes() -> String {
+        let stored = (UserDefaults.standard.string(forKey: "WebTickrCloudflareOAuthScopes") ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !stored.isEmpty { return stored }
+        let bundled = (Bundle.main.object(forInfoDictionaryKey: "WebTickrCloudflareOAuthScopes") as? String ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return bundled.isEmpty ? "account.read analytics.read offline_access" : bundled
+    }
+
+    static func refreshCloudflareAccessToken() async throws -> String {
+        guard let refreshToken = readSecret(query: cfRefreshCredential), !refreshToken.isEmpty else {
+            throw AnalyticsError.rejected
+        }
+        let clientID = cloudflareClientID()
+        guard !clientID.isEmpty else { throw AnalyticsError.rejected }
+
+        var req = URLRequest(url: URL(string: "https://dash.cloudflare.com/oauth2/token")!, timeoutInterval: 12)
+        req.httpMethod = "POST"
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        var comps = URLComponents()
+        comps.queryItems = [
+            URLQueryItem(name: "client_id", value: clientID),
+            URLQueryItem(name: "refresh_token", value: refreshToken),
+            URLQueryItem(name: "grant_type", value: "refresh_token")
+        ]
+        req.httpBody = comps.percentEncodedQuery?.data(using: .utf8)
+
+        let (data, resp) = try await secureSession.data(for: req)
+        guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
+            throw AnalyticsError.rejected
+        }
+        struct RefreshResponse: Decodable {
+            let access_token: String
+            let refresh_token: String?
+            let expires_in: Int?
+        }
+        let decoded = try JSONDecoder().decode(RefreshResponse.self, from: data)
+        _ = saveCloudflareTokens(accessToken: decoded.access_token, refreshToken: decoded.refresh_token, expiresIn: decoded.expires_in)
+        return decoded.access_token
+    }
+
+    static func validCloudflareAccessToken() async throws -> String {
+        let expiresAt = UserDefaults.standard.double(forKey: cfExpiresAtKey)
+        let isExpired = expiresAt > 0 && Date().timeIntervalSince1970 >= expiresAt
+        if !isExpired, let saved = readSecret(query: cfCredential), !saved.isEmpty {
+            return saved
+        }
+        if hasCloudflareRefreshToken() {
+            return try await refreshCloudflareAccessToken()
+        }
+        if let saved = readSecret(query: cfCredential), !saved.isEmpty {
+            return saved
+        }
+        throw AnalyticsError.noCredentials
     }
 
     static func saveGoogleToken(_ token: String) -> Bool {
-        saveSecret(token, query: gaCredential)
+        saveGoogleTokens(accessToken: token, refreshToken: nil, expiresIn: nil)
+    }
+
+    static func saveGoogleTokens(accessToken: String, refreshToken: String?, expiresIn: Int?) -> Bool {
+        guard saveSecret(accessToken, query: gaCredential) else { return false }
+        if let refreshToken, !refreshToken.isEmpty {
+            _ = saveSecret(refreshToken, query: gaRefreshCredential)
+        }
+        if let expiresIn, expiresIn > 0 {
+            let expiry = Date().addingTimeInterval(TimeInterval(max(60, expiresIn - 120)))
+            UserDefaults.standard.set(expiry.timeIntervalSince1970, forKey: gaExpiresAtKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: gaExpiresAtKey)
+        }
+        return true
     }
 
     static func hasGoogleToken() -> Bool {
-        readSecret(query: gaCredential) != nil
+        readSecret(query: gaCredential) != nil || readSecret(query: gaRefreshCredential) != nil
+    }
+
+    static func hasGoogleRefreshToken() -> Bool {
+        readSecret(query: gaRefreshCredential) != nil
     }
 
     static func clearGoogleToken() {
         SecItemDelete(gaCredential as CFDictionary)
+        SecItemDelete(gaRefreshCredential as CFDictionary)
+        UserDefaults.standard.removeObject(forKey: gaExpiresAtKey)
     }
 
     static func saveGoogleClientID(_ clientID: String) {
@@ -119,16 +267,71 @@ struct Analytics {
     }
 
     static func googleClientID() -> String {
-        UserDefaults.standard.string(forKey: "WebTickrGoogleOAuthClientID") ?? ""
+        let stored = (UserDefaults.standard.string(forKey: "WebTickrGoogleOAuthClientID") ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !stored.isEmpty { return stored }
+        return (Bundle.main.object(forInfoDictionaryKey: "WebTickrGoogleOAuthClientID") as? String ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func refreshGoogleAccessToken() async throws -> String {
+        guard let refreshToken = readSecret(query: gaRefreshCredential), !refreshToken.isEmpty else {
+            throw AnalyticsError.rejected
+        }
+        let clientID = googleClientID()
+        guard !clientID.isEmpty else { throw AnalyticsError.rejected }
+
+        var req = URLRequest(url: URL(string: "https://oauth2.googleapis.com/token")!, timeoutInterval: 12)
+        req.httpMethod = "POST"
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        var comps = URLComponents()
+        comps.queryItems = [
+            URLQueryItem(name: "client_id", value: clientID),
+            URLQueryItem(name: "refresh_token", value: refreshToken),
+            URLQueryItem(name: "grant_type", value: "refresh_token")
+        ]
+        req.httpBody = comps.percentEncodedQuery?.data(using: .utf8)
+
+        let (data, resp) = try await secureSession.data(for: req)
+        guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
+            throw AnalyticsError.rejected
+        }
+        struct RefreshResponse: Decodable {
+            let access_token: String
+            let expires_in: Int?
+        }
+        let decoded = try JSONDecoder().decode(RefreshResponse.self, from: data)
+        _ = saveGoogleTokens(accessToken: decoded.access_token, refreshToken: nil, expiresIn: decoded.expires_in)
+        return decoded.access_token
+    }
+
+    static func validGoogleAccessToken() async throws -> String {
+        let expiresAt = UserDefaults.standard.double(forKey: gaExpiresAtKey)
+        let isExpired = expiresAt > 0 && Date().timeIntervalSince1970 >= expiresAt
+        if !isExpired, let saved = readSecret(query: gaCredential), !saved.isEmpty {
+            return saved
+        }
+        if hasGoogleRefreshToken() {
+            return try await refreshGoogleAccessToken()
+        }
+        if let saved = readSecret(query: gaCredential), !saved.isEmpty {
+            return saved
+        }
+        throw AnalyticsError.noCredentials
     }
 
     private static func saveSecret(_ value: String, query: [String: Any]) -> Bool {
         let data = Data(value.utf8)
-        let status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        let attrs: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        ]
+        let status = SecItemUpdate(query as CFDictionary, attrs as CFDictionary)
         if status == errSecSuccess { return true }
         guard status == errSecItemNotFound else { return false }
         var item = query
         item[kSecValueData as String] = data
+        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
     }
 
@@ -177,10 +380,15 @@ struct Analytics {
 
     // MARK: - Cloudflare Auto-Discovery (Proves Ownership Automatically)
 
+    private struct CFPage: Decodable {
+        let total_pages: Int?
+    }
+
     private struct CFAccountsResponse: Decodable {
         struct Account: Decodable { let id: String; let name: String }
         let success: Bool
         let result: [Account]?
+        let result_info: CFPage?
     }
 
     private struct CFRumSitesResponse: Decodable {
@@ -192,41 +400,74 @@ struct Analytics {
         }
         let success: Bool
         let result: [Site]?
+        let result_info: CFPage?
+    }
+
+    private static func cloudflareAccounts(token: String) async throws -> [CFAccountsResponse.Account] {
+        var page = 1
+        var accounts: [CFAccountsResponse.Account] = []
+        var seen = Set<String>()
+        while page <= 10 {
+            guard let url = URL(string: "https://api.cloudflare.com/client/v4/accounts?per_page=50&page=\(page)") else {
+                throw AnalyticsError.invalidData
+            }
+            var req = URLRequest(url: url, timeoutInterval: 12)
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            let (data, resp) = try await secureSession.data(for: req)
+            guard let http = resp as? HTTPURLResponse else { throw AnalyticsError.invalidData }
+            if [401, 403].contains(http.statusCode) { throw AnalyticsError.rejected }
+            guard http.statusCode == 200 else { throw AnalyticsError.invalidData }
+            let decoded = try JSONDecoder().decode(CFAccountsResponse.self, from: data)
+            guard decoded.success, let batch = decoded.result else { throw AnalyticsError.rejected }
+            if batch.isEmpty || batch.contains(where: { seen.contains($0.id) }) { break }
+            for account in batch where seen.insert(account.id).inserted { accounts.append(account) }
+            let total = decoded.result_info?.total_pages ?? page
+            if page >= total || batch.count < 50 { break }
+            page += 1
+        }
+        if accounts.isEmpty { throw AnalyticsError.rejected }
+        return accounts
+    }
+
+    private static func cloudflareRumSites(token: String, accountID: String) async -> [CFRumSitesResponse.Site] {
+        guard let encoded = accountID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else { return [] }
+        var page = 1
+        var sites: [CFRumSitesResponse.Site] = []
+        var seen = Set<String>()
+        while page <= 10 {
+            guard let rumURL = URL(string: "https://api.cloudflare.com/client/v4/accounts/\(encoded)/rum/site_info/list?per_page=50&page=\(page)") else { break }
+            var rumReq = URLRequest(url: rumURL, timeoutInterval: 12)
+            rumReq.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            guard let (rumData, rumResp) = try? await secureSession.data(for: rumReq),
+                  let rumHttp = rumResp as? HTTPURLResponse, rumHttp.statusCode == 200,
+                  let rumDecoded = try? JSONDecoder().decode(CFRumSitesResponse.self, from: rumData),
+                  let batch = rumDecoded.result else { break }
+            if batch.isEmpty { break }
+            let fresh = batch.filter { seen.insert($0.site_tag).inserted }
+            if fresh.isEmpty { break }
+            sites.append(contentsOf: fresh)
+            let total = rumDecoded.result_info?.total_pages ?? page
+            if page >= total || batch.count < 50 { break }
+            page += 1
+        }
+        return sites
     }
 
     static func discoverCloudflareSites(token: String) async throws -> [DiscoveredCloudflareSite] {
-        var req = URLRequest(url: URL(string: "https://api.cloudflare.com/client/v4/accounts?per_page=50")!, timeoutInterval: 12)
-        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        let (data, resp) = try await URLSession.shared.data(for: req)
-        guard let http = resp as? HTTPURLResponse else { throw AnalyticsError.invalidData }
-        if [401, 403].contains(http.statusCode) { throw AnalyticsError.rejected }
-        guard http.statusCode == 200 else { throw AnalyticsError.invalidData }
-
-        let decoded = try JSONDecoder().decode(CFAccountsResponse.self, from: data)
-        guard decoded.success, let accounts = decoded.result, !accounts.isEmpty else {
-            throw AnalyticsError.rejected
-        }
+        let accounts = try await cloudflareAccounts(token: token)
 
         var discovered: [DiscoveredCloudflareSite] = []
         for account in accounts {
-            guard let rumURL = URL(string: "https://api.cloudflare.com/client/v4/accounts/\(account.id)/rum/site_info/list?per_page=50") else { continue }
-            var rumReq = URLRequest(url: rumURL, timeoutInterval: 12)
-            rumReq.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-            if let (rumData, rumResp) = try? await URLSession.shared.data(for: rumReq),
-               let rumHttp = rumResp as? HTTPURLResponse, rumHttp.statusCode == 200,
-               let rumDecoded = try? JSONDecoder().decode(CFRumSitesResponse.self, from: rumData),
-               let sites = rumDecoded.result {
-                for s in sites {
-                    let rawHost = s.host ?? s.ruleset?.zone_name ?? ""
-                    let clean = TrackedSite.normalizeHost(rawHost)
-                    guard !clean.isEmpty else { continue }
-                    discovered.append(DiscoveredCloudflareSite(
-                        id: "\(account.id)::\(clean)",
-                        accountId: account.id,
-                        accountName: account.name,
-                        host: clean
-                    ))
-                }
+            for s in await cloudflareRumSites(token: token, accountID: account.id) {
+                let rawHost = s.host ?? s.ruleset?.zone_name ?? ""
+                let clean = TrackedSite.normalizeHost(rawHost)
+                guard !clean.isEmpty else { continue }
+                discovered.append(DiscoveredCloudflareSite(
+                    id: "\(account.id)::\(clean)",
+                    accountId: account.id,
+                    accountName: account.name,
+                    host: clean
+                ))
             }
         }
 
@@ -243,6 +484,22 @@ struct Analytics {
         return unique
     }
 
+    static func discoverCloudflareSitesUsingSavedToken() async throws -> [DiscoveredCloudflareSite] {
+        if hasCloudflareToken() {
+            let token = try await validCloudflareAccessToken()
+            do {
+                return try await discoverCloudflareSites(token: token)
+            } catch AnalyticsError.rejected where hasCloudflareRefreshToken() {
+                let refreshed = try await refreshCloudflareAccessToken()
+                return try await discoverCloudflareSites(token: refreshed)
+            }
+        }
+        if UserDefaults.standard.bool(forKey: "WebTickrUseLocalWrangler"), let local = wranglerToken(), !local.isEmpty {
+            return try await discoverCloudflareSites(token: local)
+        }
+        throw AnalyticsError.noCredentials
+    }
+
     // MARK: - Google Analytics 4 Discovery & Live Fetch (Covers Google Sites + GoDaddy)
 
     private struct GA4AccountSummariesResponse: Decodable {
@@ -255,25 +512,50 @@ struct Analytics {
             let propertySummaries: [PropertySummary]?
         }
         let accountSummaries: [Summary]?
+        let nextPageToken: String?
     }
 
     static func discoverGA4Properties(accessToken: String) async throws -> [DiscoveredGA4Property] {
-        var req = URLRequest(url: URL(string: "https://analyticsadmin.googleapis.com/v1beta/accountSummaries?pageSize=50")!, timeoutInterval: 12)
-        req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-        let (data, resp) = try await URLSession.shared.data(for: req)
-        guard let http = resp as? HTTPURLResponse else { throw AnalyticsError.invalidData }
-        if [401, 403].contains(http.statusCode) { throw AnalyticsError.rejected }
-        guard http.statusCode == 200 else { throw AnalyticsError.invalidData }
-
-        let decoded = try JSONDecoder().decode(GA4AccountSummariesResponse.self, from: data)
+        var pageToken: String?
         var props: [DiscoveredGA4Property] = []
-        for summary in decoded.accountSummaries ?? [] {
-            for p in summary.propertySummaries ?? [] {
-                let numID = p.property.replacingOccurrences(of: "properties/", with: "")
-                props.append(DiscoveredGA4Property(id: numID, displayName: p.displayName, accountName: summary.displayName))
+        var pages = 0
+        repeat {
+            pages += 1
+            var comps = URLComponents(string: "https://analyticsadmin.googleapis.com/v1beta/accountSummaries")!
+            var items = [URLQueryItem(name: "pageSize", value: "200")]
+            if let pageToken, !pageToken.isEmpty {
+                items.append(URLQueryItem(name: "pageToken", value: pageToken))
             }
-        }
+            comps.queryItems = items
+            guard let url = comps.url else { throw AnalyticsError.invalidData }
+            var req = URLRequest(url: url, timeoutInterval: 12)
+            req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+            let (data, resp) = try await secureSession.data(for: req)
+            guard let http = resp as? HTTPURLResponse else { throw AnalyticsError.invalidData }
+            if [401, 403].contains(http.statusCode) { throw AnalyticsError.rejected }
+            guard http.statusCode == 200 else { throw AnalyticsError.invalidData }
+
+            let decoded = try JSONDecoder().decode(GA4AccountSummariesResponse.self, from: data)
+            for summary in decoded.accountSummaries ?? [] {
+                for p in summary.propertySummaries ?? [] {
+                    let numID = p.property.replacingOccurrences(of: "properties/", with: "")
+                    guard !numID.isEmpty, numID.allSatisfy(\.isNumber) else { continue }
+                    props.append(DiscoveredGA4Property(id: numID, displayName: p.displayName, accountName: summary.displayName))
+                }
+            }
+            pageToken = decoded.nextPageToken
+        } while pageToken?.isEmpty == false && pages < 10
         return props
+    }
+
+    static func discoverGA4PropertiesUsingSavedToken() async throws -> [DiscoveredGA4Property] {
+        let token = try await validGoogleAccessToken()
+        do {
+            return try await discoverGA4Properties(accessToken: token)
+        } catch AnalyticsError.rejected where hasGoogleRefreshToken() {
+            let refreshed = try await refreshGoogleAccessToken()
+            return try await discoverGA4Properties(accessToken: refreshed)
+        }
     }
 
     private struct GA4ReportResponse: Decodable {
@@ -286,7 +568,8 @@ struct Analytics {
 
     private static func fetchGA4Reading(accessToken: String, propertyId: String, now: Date) async throws -> SiteReading {
         let cleanID = propertyId.replacingOccurrences(of: "properties/", with: "")
-        guard let url = URL(string: "https://analyticsdata.googleapis.com/v1beta/properties/\(cleanID):runReport") else {
+        guard !cleanID.isEmpty, cleanID.allSatisfy(\.isNumber),
+              let url = URL(string: "https://analyticsdata.googleapis.com/v1beta/properties/\(cleanID):runReport") else {
             throw AnalyticsError.invalidData
         }
 
@@ -300,7 +583,7 @@ struct Analytics {
             req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            let (data, resp) = try await secureSession.data(for: req)
             guard let http = resp as? HTTPURLResponse else { throw AnalyticsError.invalidData }
             if [401, 403].contains(http.statusCode) { throw AnalyticsError.rejected }
             guard http.statusCode == 200 else { throw AnalyticsError.invalidData }
@@ -310,7 +593,8 @@ struct Analytics {
         }
 
         async let todayCount = runRange(startDate: "today", endDate: "today")
-        async let allTimeCount = runRange(startDate: "2020-01-01", endDate: "today")
+        // GA4 Data API rejects any start date before 2015-08-14.
+        async let allTimeCount = runRange(startDate: "2015-08-14", endDate: "today")
         let (today, allTime) = try await (todayCount, allTimeCount)
         return SiteReading(today: today, allTime: max(today, allTime), historyFrom: nil,
                            fetched: now, sourceLabel: "Google Analytics", error: nil)
@@ -345,13 +629,27 @@ struct Analytics {
             return false
         }
         if !gaSites.isEmpty {
-            if let gaToken = readSecret(query: gaCredential) {
+            do {
+                var gaToken = try await validGoogleAccessToken()
                 for site in gaSites {
                     if case let .googleAnalytics(propertyId, _) = site.source {
                         do {
                             let reading = try await fetchGA4Reading(accessToken: gaToken, propertyId: propertyId, now: now)
                             readings[site.id.uuidString] = reading
                             anySucceeded = true
+                        } catch AnalyticsError.rejected where hasGoogleRefreshToken() {
+                            do {
+                                gaToken = try await refreshGoogleAccessToken()
+                                let reading = try await fetchGA4Reading(accessToken: gaToken, propertyId: propertyId, now: now)
+                                readings[site.id.uuidString] = reading
+                                anySucceeded = true
+                            } catch {
+                                firstError = firstError ?? error
+                                readings[site.id.uuidString] = SiteReading(
+                                    today: 0, allTime: 0, historyFrom: nil, fetched: now,
+                                    sourceLabel: "Google Analytics", error: error.localizedDescription
+                                )
+                            }
                         } catch {
                             firstError = firstError ?? error
                             readings[site.id.uuidString] = SiteReading(
@@ -361,8 +659,8 @@ struct Analytics {
                         }
                     }
                 }
-            } else {
-                firstError = firstError ?? AnalyticsError.noCredentials
+            } catch {
+                firstError = firstError ?? error
             }
         }
 
@@ -374,12 +672,20 @@ struct Analytics {
     }
 
     private static func fetchCloudflareGroup(sites: [TrackedSite], previous: Snapshot?, now: Date) async throws -> [String: SiteReading] {
-        let token: String
-        if let saved = readSecret(query: cfCredential) {
-            token = saved
-        } else if !UserDefaults.standard.bool(forKey: "WebTickrUseLocalWrangler") {
+        if hasCloudflareToken() {
+            let token = try await validCloudflareAccessToken()
+            do {
+                return try await queryCloudflareSites(token: token, sites: sites, previous: previous, now: now)
+            } catch AnalyticsError.rejected where hasCloudflareRefreshToken() {
+                let refreshed = try await refreshCloudflareAccessToken()
+                return try await queryCloudflareSites(token: refreshed, sites: sites, previous: previous, now: now)
+            }
+        }
+        guard UserDefaults.standard.bool(forKey: "WebTickrUseLocalWrangler") else {
             throw AnalyticsError.noCredentials
-        } else if let current = wranglerToken() {
+        }
+        let token: String
+        if let current = wranglerToken() {
             do {
                 return try await queryCloudflareSites(token: current, sites: sites, previous: previous, now: now)
             } catch AnalyticsError.rejected {
@@ -420,7 +726,6 @@ struct Analytics {
                 accountSites.allSatisfy { prev.reading(for: $0)?.historyFrom != nil }
             } ?? false
 
-            let historyFrom = canResumeAll ? (previous!.reading(for: accountSites[0])?.historyFrom ?? oldestFullDay) : oldestFullDay
             var priorTotals: [String: Int] = [:]
             for site in accountSites {
                 if canResumeAll, let prevReading = previous?.reading(for: site) {
@@ -441,6 +746,9 @@ struct Analytics {
             for site in accountSites {
                 let todayCount = todayMap[site.host] ?? 0
                 let prior = priorTotals[site.host] ?? 0
+                let historyFrom = canResumeAll
+                    ? (previous?.reading(for: site)?.historyFrom ?? oldestFullDay)
+                    : oldestFullDay
                 output[site.id.uuidString] = SiteReading(
                     today: todayCount,
                     allTime: prior + todayCount,
@@ -475,10 +783,11 @@ struct Analytics {
 
     private static func queryCloudflareWindow(token: String, accountId: String, hosts: [String], from: Date, to: Date) async throws -> [String: Int] {
         let dateFormat = ISO8601DateFormatter()
+        let safeAccount = GraphQLText.string(accountId)
         let expanded = hosts.flatMap { [$0, "www." + $0] }
-        let hostList = expanded.map { "\"\($0)\"" }.joined(separator: ",")
+        let hostList = expanded.map { "\"\(GraphQLText.string($0))\"" }.joined(separator: ",")
         let query = """
-        { viewer { accounts(filter:{accountTag:"\(accountId)"}) {
+        { viewer { accounts(filter:{accountTag:"\(safeAccount)"}) {
           rumPageloadEventsAdaptiveGroups(limit:100, filter:{
             datetime_geq:"\(dateFormat.string(from: from))",
             datetime_lt:"\(dateFormat.string(from: to))",
@@ -491,7 +800,7 @@ struct Analytics {
         request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(["query": query])
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await secureSession.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw AnalyticsError.invalidData }
         if [401, 403].contains(http.statusCode) { throw AnalyticsError.rejected }
         guard http.statusCode == 200 else { throw AnalyticsError.invalidData }
@@ -502,16 +811,33 @@ struct Analytics {
             }
             throw AnalyticsError.invalidData
         }
-        guard let groups = envelope.data?.viewer.accounts.first?.rumPageloadEventsAdaptiveGroups else {
+        guard let rows = envelope.data?.viewer.accounts.first?.rumPageloadEventsAdaptiveGroups else {
             throw AnalyticsError.rejected
         }
+        let groups = rows.map { (host: $0.dimensions.requestHost, visits: $0.sum.visits) }
+        return VisitRollup.totals(hosts: hosts, groups: groups)
+    }
+}
+
+enum GraphQLText {
+    static func string(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "\\", with: "\\\\")
+           .replacingOccurrences(of: "\"", with: "\\\"")
+           .replacingOccurrences(of: "\n", with: "")
+           .replacingOccurrences(of: "\r", with: "")
+    }
+}
+
+enum VisitRollup {
+    static func totals(hosts: [String], groups: [(host: String, visits: Double)]) -> [String: Int] {
         var totals = Dictionary(uniqueKeysWithValues: hosts.map { ($0, 0) })
         for group in groups {
-            let host = group.dimensions.requestHost.lowercased()
+            let host = group.host.lowercased()
             let canonical = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
-            if totals[canonical] != nil {
-                totals[canonical, default: 0] += Int(group.sum.visits.rounded())
-            }
+            guard totals[canonical] != nil else { continue }
+            let rounded = group.visits.rounded()
+            guard rounded.isFinite, rounded >= 0, rounded < Double(Int.max) else { continue }
+            totals[canonical, default: 0] += Int(rounded)
         }
         return totals
     }

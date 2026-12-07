@@ -123,10 +123,12 @@ final class ResizeSurface: NSView {
     private var resetItem: NSMenuItem!
     private var settingsWindow: NSWindow?
     private var settingsObserver: AnyCancellable?
+    private var snapshotObserver: AnyCancellable?
     private var moving = false
     private var requestedResizeFrame: NSRect?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        applyActivationPolicy(hideDockIcon: preferences.settings.hideDockIcon)
         if let url = Bundle.main.url(forResource: "WebTickr", withExtension: "icns"),
            let icon = NSImage(contentsOf: url) {
             NSApp.applicationIconImage = icon
@@ -137,7 +139,7 @@ final class ResizeSurface: NSView {
         tile.title = "WebTickr"
         tile.backgroundColor = .clear
         tile.isOpaque = false
-        tile.hasShadow = false
+        tile.hasShadow = true
         tile.hidesOnDeactivate = false
         tile.isReleasedWhenClosed = false
         tile.animationBehavior = .none
@@ -176,9 +178,16 @@ final class ResizeSurface: NSView {
         settingsObserver = preferences.$settings.dropFirst().sink { [weak self] settings in
             self?.apply(settings)
         }
+        snapshotObserver = model.$snapshot.sink { [weak self] _ in
+            self?.updateStatusBarBadge()
+        }
         tile.orderFrontRegardless()
-        model.start()
-        showSettings()
+        model.start(refreshIntervalSeconds: preferences.settings.refreshIntervalSeconds)
+        // Quiet native widget launch: only open Settings automatically if no sites or tokens are connected yet
+        let hasAnyToken = Analytics.hasCloudflareToken() || Analytics.hasGoogleToken()
+        if siteStore.enabledSites.isEmpty || !hasAnyToken {
+            showSettings()
+        }
     }
 
     func applicationDidChangeScreenParameters(_ notification: Notification) { restorePlacement() }
@@ -235,11 +244,12 @@ final class ResizeSurface: NSView {
     }
 
     private func installMenu() {
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        let badge = NSApp.applicationIconImage.copy() as? NSImage
-        badge?.size = NSSize(width: 19, height: 19)
-        badge?.accessibilityDescription = "WebTickr"
-        item.button?.image = badge
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        let symbolConfig = NSImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
+        let heartbeat = NSImage(systemSymbolName: "waveform.path.ecg", accessibilityDescription: "WebTickr")?
+            .withSymbolConfiguration(symbolConfig)
+        heartbeat?.isTemplate = true
+        item.button?.image = heartbeat
         item.button?.toolTip = "WebTickr"
         let menu = NSMenu()
         menu.addItem(withTitle: "Websites & Settings…", action: #selector(showSettings), keyEquivalent: ",")
@@ -259,7 +269,30 @@ final class ResizeSurface: NSView {
         statusItem = item
     }
 
+    private func applyActivationPolicy(hideDockIcon: Bool) {
+        let desired: NSApplication.ActivationPolicy = hideDockIcon ? .accessory : .regular
+        guard NSApp.activationPolicy() != desired else { return }
+        NSApp.setActivationPolicy(desired)
+        if desired == .regular {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
+    private func updateStatusBarBadge() {
+        guard let button = statusItem?.button else { return }
+        if preferences.settings.showMenuBarCount && !siteStore.enabledSites.isEmpty {
+            button.title = " " + model.totalToday.formatted()
+            button.imagePosition = .imageLeading
+        } else {
+            button.title = ""
+            button.imagePosition = .imageOnly
+        }
+    }
+
     private func apply(_ settings: TileSettings) {
+        applyActivationPolicy(hideDockIcon: settings.hideDockIcon)
+        model.updateRefreshInterval(seconds: settings.refreshIntervalSeconds)
+        updateStatusBarBadge()
         if tile.frame.size != settings.size {
             var frame = requestedResizeFrame ?? tile.frame
             if requestedResizeFrame == nil {
@@ -370,7 +403,7 @@ final class ResizeSurface: NSView {
             window.center()
             settingsWindow = window
         }
-        NSApp.activate()
+        NSApp.activate(ignoringOtherApps: true)
         settingsWindow?.makeKeyAndOrderFront(nil)
     }
 

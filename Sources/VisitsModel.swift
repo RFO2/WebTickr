@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Foundation
 import SwiftUI
@@ -59,15 +60,16 @@ struct TrackedSite: Codable, Identifiable, Equatable, Sendable {
 
     static func normalizeHost(_ raw: String) -> String {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if let url = URL(string: s.contains("://") ? s : "https://\(s)"), let host = url.host, !host.isEmpty {
-            s = host
-        } else {
-            s = s.replacingOccurrences(of: "https://", with: "")
-                .replacingOccurrences(of: "http://", with: "")
-                .split(separator: "/").first.map(String.init) ?? s
-        }
-        if s.hasPrefix("www.") { s = String(s.dropFirst(4)) }
-        return s
+        guard !s.isEmpty else { return "" }
+        if s.hasPrefix("//") { s = "https:" + s }
+        let candidate = s.contains("://") ? s : "https://\(s)"
+        guard var host = URL(string: candidate)?.host, !host.isEmpty else { return "" }
+        while host.hasSuffix(".") { host.removeLast() }
+        if host.hasPrefix("www.") { host = String(host.dropFirst(4)) }
+        while host.hasSuffix(".") { host.removeLast() }
+        guard !host.isEmpty, host == "localhost" || host.contains(".") else { return "" }
+        guard !host.contains(where: { $0.isWhitespace || $0 == "/" || $0 == "\\" || $0 == "\"" }) else { return "" }
+        return host
     }
 
 
@@ -166,15 +168,15 @@ struct SiteDetectionResult: Sendable {
 
     var summaryMessage: String {
         if hasCloudflareProxy || hasCloudflareBeacon {
-            return "\(normalizedHost) is routed through Cloudflare. Paste a read-only Cloudflare token below to verify ownership and auto-load your sites."
+            return "\(normalizedHost) is routed through Cloudflare. Click Connect Cloudflare below to verify ownership and auto-load your sites."
         }
         if isGoogleSite {
-            return "Google Site detected (\(normalizedHost)). Enable Google Analytics 4 in Google Sites Settings, then connect below to verify ownership."
+            return "Google Site detected (\(normalizedHost)). Enable Google Analytics 4 in Google Sites Settings, then Sign in with Google below."
         }
         if isGoDaddySite {
-            return "GoDaddy domain detected (\(normalizedHost)). Turn on Google Analytics in GoDaddy (or move DNS to Cloudflare), then connect below."
+            return "GoDaddy domain detected (\(normalizedHost)). Turn on Google Analytics in GoDaddy (or route DNS through Cloudflare), then connect below."
         }
-        return "Ready to connect \(normalizedHost). Pick your provider below — verifying your read-only token automatically proves ownership."
+        return "Ready to connect \(normalizedHost). Pick your provider below to sign in and verify ownership automatically."
     }
 }
 
@@ -205,7 +207,7 @@ enum SiteDetector {
         if let dohURL = URL(string: "https://cloudflare-dns.com/dns-query?name=\(host)&type=NS") {
             var req = URLRequest(url: dohURL, timeoutInterval: 4)
             req.setValue("application/dns-json", forHTTPHeaderField: "Accept")
-            if let (data, resp) = try? await URLSession.shared.data(for: req),
+            if let (data, resp) = try? await Analytics.secureSession.data(for: req),
                let http = resp as? HTTPURLResponse, http.statusCode == 200,
                let decoded = try? JSONDecoder().decode(DoHResponse.self, from: data) {
                 reachable = true
@@ -249,11 +251,22 @@ enum SiteDetector {
 
     private var lastFetched: Snapshot?
     private var refreshing = false
+    private var refreshInterval: TimeInterval = 300
     private var timer: Timer?
     private var sitesObserver: AnyCancellable?
+    private var wakeObserver: NSObjectProtocol?
+    private var dayObserver: NSObjectProtocol?
 
     private static var cache: URL {
+        URL.applicationSupportDirectory.appendingPathComponent("WebTickr/snapshot.json")
+    }
+
+    private static var legacyCache: URL {
         URL.applicationSupportDirectory.appendingPathComponent("Website Visits/snapshot.json")
+    }
+
+    var totalToday: Int {
+        siteStore.enabledSites.reduce(0) { $0 + (snapshot?.reading(for: $1)?.today ?? 0) }
     }
 
     init(siteStore: SiteStore) {
@@ -263,17 +276,45 @@ enum SiteDetector {
         }
     }
 
-    func start() {
-        if let data = try? Data(contentsOf: Self.cache),
-           let cached = try? JSONDecoder().decode(Snapshot.self, from: data) {
+    isolated deinit {
+        timer?.invalidate()
+        if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
+        if let dayObserver { NotificationCenter.default.removeObserver(dayObserver) }
+    }
+
+    func start(refreshIntervalSeconds: Int = 300) {
+        let data = (try? Data(contentsOf: Self.cache)) ?? (try? Data(contentsOf: Self.legacyCache))
+        if let data, let cached = try? JSONDecoder().decode(Snapshot.self, from: data) {
             lastFetched = cached
             if Analytics.calendar.isDateInToday(cached.day) {
                 snapshot = cached
                 status = "Refreshing"
             }
         }
+        updateRefreshInterval(seconds: refreshIntervalSeconds)
+        if wakeObserver == nil {
+            wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in self?.refresh() }
+            }
+        }
+        if dayObserver == nil {
+            dayObserver = NotificationCenter.default.addObserver(
+                forName: .NSCalendarDayChanged, object: nil, queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in self?.refresh() }
+            }
+        }
         refresh()
-        timer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
+    }
+
+    func updateRefreshInterval(seconds: Int) {
+        let clamped = TimeInterval(max(60, seconds))
+        guard timer == nil || refreshInterval != clamped else { return }
+        refreshInterval = clamped
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: clamped, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
     }

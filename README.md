@@ -20,10 +20,17 @@ This preview is ad hoc signed and has yet to be notarized by Apple. macOS Gateke
 
 ## Connect analytics
 
-1. Open WebTickr and choose **Websites → Add Website**.
+1. Open WebTickr and choose **Websites -> Add Website** (or **Sign In** in Settings).
 2. Enter your website address and choose its analytics provider.
-3. For Cloudflare, enable Web Analytics on the site and use an API token limited to your account with **Account Analytics: Read** and **Account Settings: Read**. The app stores the token in macOS Keychain. [Cloudflare token guide](https://developers.cloudflare.com/analytics/graphql-api/getting-started/authentication/api-token-auth/)
-4. Google Analytics is an advanced preview. For a Google Sites or GoDaddy website, install a GA4 measurement ID on the site first. The app currently requires user-supplied Google OAuth configuration or a read-only access token. Public Google sign-in still needs a configured app and end-to-end testing.
+3. **Cloudflare:** Click **Connect Cloudflare** to sign in via Cloudflare OAuth 2.0 + PKCE (read-only analytics access, auto-refreshing in macOS Keychain). You can also connect via a read-only API token (**Account Analytics: Read** and **Account Settings: Read**) under **Client ID / Token...**.
+4. **Google Sites & GoDaddy (GA4):** Install a GA4 measurement ID on your site, then click **Sign in with Google** (OAuth 2.0 + PKCE with Keychain refresh-token auto-refresh) to verify ownership and pick your GA4 property.
+
+### Public OAuth Release Setup (Developer)
+
+To enable 1-click sign-in out of the box for every user who downloads WebTickr, add your public Client IDs to `Resources/Info.plist` before building:
+- `WebTickrCloudflareOAuthClientID`: Public Cloudflare OAuth Client ID (Authorization Code + PKCE, redirect URI `webtickr://oauth/cloudflare`, scopes including `offline_access`).
+- `WebTickrCloudflareOAuthScopes`: Space-separated scope IDs matching your Cloudflare OAuth client registration.
+- `WebTickrGoogleOAuthClientID`: Public Google Cloud Desktop OAuth Client ID (`analytics.readonly` scope).
 
 Cloudflare visits and GA4 sessions are different metrics. Cloudflare history is limited by the provider's retention window. The tile refreshes about every five minutes while the app runs, and the provider can take longer to report new activity.
 
