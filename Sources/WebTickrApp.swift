@@ -118,6 +118,7 @@ final class ResizeSurface: NSView {
     private var dragSurface: DragSurface!
     private var resizeSurface: ResizeSurface!
     private var statusItem: NSStatusItem?
+    private var hideDockIconItem: NSMenuItem!
     private var moveItem: NSMenuItem!
     private var lockItem: NSMenuItem!
     private var resetItem: NSMenuItem!
@@ -127,8 +128,11 @@ final class ResizeSurface: NSView {
     private var moving = false
     private var requestedResizeFrame: NSRect?
 
-    func applicationDidFinishLaunching(_ notification: Notification) {
+    func configureActivationPolicy() {
         applyActivationPolicy(hideDockIcon: preferences.settings.hideDockIcon)
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
         if let url = Bundle.main.url(forResource: "WebTickr", withExtension: "icns"),
            let icon = NSImage(contentsOf: url) {
             NSApp.applicationIconImage = icon
@@ -253,6 +257,7 @@ final class ResizeSurface: NSView {
         item.button?.toolTip = "WebTickr"
         let menu = NSMenu()
         menu.addItem(withTitle: "Websites & Settings…", action: #selector(showSettings), keyEquivalent: ",")
+        hideDockIconItem = menu.addItem(withTitle: "Hide Dock Icon", action: #selector(toggleDockIcon), keyEquivalent: "")
         menu.addItem(withTitle: "Refresh Counts", action: #selector(refresh), keyEquivalent: "r")
         menu.addItem(.separator())
         moveItem = menu.addItem(withTitle: "Move or Resize…", action: #selector(toggleMoveMode), keyEquivalent: "")
@@ -273,7 +278,7 @@ final class ResizeSurface: NSView {
         let desired: NSApplication.ActivationPolicy = hideDockIcon ? .accessory : .regular
         guard NSApp.activationPolicy() != desired else { return }
         NSApp.setActivationPolicy(desired)
-        if desired == .regular {
+        if desired == .regular, settingsWindow?.isVisible == true {
             NSApp.activate(ignoringOtherApps: true)
         }
     }
@@ -291,6 +296,7 @@ final class ResizeSurface: NSView {
 
     private func apply(_ settings: TileSettings) {
         applyActivationPolicy(hideDockIcon: settings.hideDockIcon)
+        hideDockIconItem.state = settings.hideDockIcon ? .on : .off
         model.updateRefreshInterval(seconds: settings.refreshIntervalSeconds)
         updateStatusBarBadge()
         if tile.frame.size != settings.size {
@@ -378,6 +384,10 @@ final class ResizeSurface: NSView {
         }
     }
 
+    @objc private func toggleDockIcon() {
+        preferences.settings.hideDockIcon.toggle()
+    }
+
     @objc private func toggleLock() {
         var settings = preferences.settings
         let lock = !settings.locked || !settings.resizingLocked
@@ -437,7 +447,7 @@ final class ResizeSurface: NSView {
     @MainActor static func main() {
         let app = NSApplication.shared
         let delegate = AppDelegate()
-        app.setActivationPolicy(.regular)
+        delegate.configureActivationPolicy()
         app.delegate = delegate
         app.run()
         withExtendedLifetime(delegate) {}
