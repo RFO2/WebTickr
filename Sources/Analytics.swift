@@ -1,6 +1,7 @@
 import Foundation
 import Security
 
+// RFO2: SiteReading now carries optional yesterday and 7-day daily history for sparklines and deltas.
 struct SiteReading: Codable, Equatable, Sendable {
     let today: Int
     let allTime: Int
@@ -8,6 +9,41 @@ struct SiteReading: Codable, Equatable, Sendable {
     let fetched: Date
     let sourceLabel: String
     let error: String?
+    let yesterday: Int?
+    let dailyHistory: [Int]?
+
+    init(
+        today: Int,
+        allTime: Int,
+        historyFrom: Date?,
+        fetched: Date,
+        sourceLabel: String,
+        error: String?,
+        yesterday: Int? = nil,
+        dailyHistory: [Int]? = nil
+    ) {
+        self.today = today
+        self.allTime = allTime
+        self.historyFrom = historyFrom
+        self.fetched = fetched
+        self.sourceLabel = sourceLabel
+        self.error = error
+        self.yesterday = yesterday
+        self.dailyHistory = dailyHistory
+    }
+
+    // RFO2: Day-over-day percent change comparing today against yesterday when available.
+    var dayOverDayDeltaPercent: Int? {
+        guard let yesterday, yesterday > 0 else { return nil }
+        let pct = (Double(today - yesterday) / Double(yesterday)) * 100.0
+        return Int(pct.rounded())
+    }
+
+    // RFO2: Rolling 7-day sum from dailyHistory when available.
+    var sevenDayTotal: Int? {
+        guard let dailyHistory, !dailyHistory.isEmpty else { return nil }
+        return dailyHistory.reduce(0, +)
+    }
 }
 
 struct Snapshot: Codable, Sendable {
@@ -560,7 +596,9 @@ struct Analytics {
 
     private struct GA4ReportResponse: Decodable {
         struct Row: Decodable {
+            struct DimensionValue: Decodable { let value: String }
             struct MetricValue: Decodable { let value: String }
+            let dimensionValues: [DimensionValue]?
             let metricValues: [MetricValue]?
         }
         let rows: [Row]?
@@ -592,12 +630,54 @@ struct Analytics {
             return Int(Double(raw) ?? 0)
         }
 
+        // RFO2: Fetch 7-day daily session series for sparklines and yesterday delta; degrades safely to nil.
+        func runSevenDaySeries() async -> [Int]? {
+            let body: [String: Any] = [
+                "dateRanges": [["startDate": "6daysAgo", "endDate": "today"]],
+                "dimensions": [["name": "date"]],
+                "metrics": [["name": "sessions"]]
+            ]
+            var req = URLRequest(url: url, timeoutInterval: 12)
+            req.httpMethod = "POST"
+            req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            guard let encoded = try? JSONSerialization.data(withJSONObject: body) else { return nil }
+            req.httpBody = encoded
+            guard let (data, resp) = try? await secureSession.data(for: req),
+                  let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                  let decoded = try? JSONDecoder().decode(GA4ReportResponse.self, from: data) else { return nil }
+            var byDayKey: [String: Int] = [:]
+            for row in decoded.rows ?? [] {
+                guard let key = row.dimensionValues?.first?.value,
+                      let raw = row.metricValues?.first?.value else { continue }
+                byDayKey[key] = max(0, Int(Double(raw) ?? 0))
+            }
+            let fmt = DateFormatter()
+            fmt.calendar = calendar
+            fmt.timeZone = calendar.timeZone
+            fmt.locale = Locale(identifier: "en_US_POSIX")
+            fmt.dateFormat = "yyyyMMdd"
+            let todayStart = calendar.startOfDay(for: now)
+            return (0..<7).map { offset in
+                let d = calendar.date(byAdding: .day, value: offset - 6, to: todayStart)!
+                return byDayKey[fmt.string(from: d)] ?? 0
+            }
+        }
+
         async let todayCount = runRange(startDate: "today", endDate: "today")
         // GA4 Data API rejects any start date before 2015-08-14.
         async let allTimeCount = runRange(startDate: "2015-08-14", endDate: "today")
-        let (today, allTime) = try await (todayCount, allTimeCount)
+        async let series = runSevenDaySeries()
+        let (today, allTime, daily) = try await (todayCount, allTimeCount, series)
+        var normalizedSeries = daily
+        if var s = normalizedSeries, s.count == 7 {
+            s[6] = today
+            normalizedSeries = s
+        }
+        let yesterday = normalizedSeries.flatMap { $0.count >= 2 ? $0[$0.count - 2] : nil }
         return SiteReading(today: today, allTime: max(today, allTime), historyFrom: nil,
-                           fetched: now, sourceLabel: "Google Analytics", error: nil)
+                           fetched: now, sourceLabel: "Google Analytics", error: nil,
+                           yesterday: yesterday, dailyHistory: normalizedSeries)
     }
 
     // MARK: - Unified Multi-Provider Fetch
@@ -743,23 +823,109 @@ struct Analytics {
                 start = end
             }
 
+            // RFO2: Fetch 7-day daily buckets in one GraphQL call for sparklines and yesterday delta.
+            let sevenDaysStart = calendar.date(byAdding: .day, value: -6, to: today)!
+            let dailySeriesByHost = await queryCloudflareDailySeries(
+                token: token, accountId: accountId, hosts: hosts, from: sevenDaysStart, to: tomorrow, today: today
+            )
+
             for site in accountSites {
                 let todayCount = todayMap[site.host] ?? 0
                 let prior = priorTotals[site.host] ?? 0
                 let historyFrom = canResumeAll
                     ? (previous?.reading(for: site)?.historyFrom ?? oldestFullDay)
                     : oldestFullDay
+                var series = dailySeriesByHost?[site.host] ?? previous?.reading(for: site)?.dailyHistory
+                if var s = series, s.count == 7 {
+                    s[6] = todayCount
+                    series = s
+                }
+                let yesterday = series.flatMap { $0.count >= 2 ? $0[$0.count - 2] : nil }
                 output[site.id.uuidString] = SiteReading(
                     today: todayCount,
                     allTime: prior + todayCount,
                     historyFrom: historyFrom,
                     fetched: now,
                     sourceLabel: "Cloudflare",
-                    error: nil
+                    error: nil,
+                    yesterday: yesterday,
+                    dailyHistory: series
                 )
             }
         }
         return output
+    }
+
+    // RFO2: GraphQL response shape for 7-day daily sparkline buckets grouped by host and date.
+    private struct DailyEnvelope: Decodable {
+        struct Viewer: Decodable {
+            struct Account: Decodable {
+                struct Group: Decodable {
+                    struct Dimensions: Decodable {
+                        let requestHost: String
+                        let date: String
+                    }
+                    struct Sum: Decodable { let visits: Double }
+                    let dimensions: Dimensions
+                    let sum: Sum
+                }
+                let rumPageloadEventsAdaptiveGroups: [Group]
+            }
+            let accounts: [Account]
+        }
+        struct ResponseData: Decodable { let viewer: Viewer }
+        let data: ResponseData?
+    }
+
+    // RFO2: Fetch 7-day daily visit history per host; returns nil on error so primary counts stay resilient.
+    private static func queryCloudflareDailySeries(
+        token: String, accountId: String, hosts: [String], from: Date, to: Date, today: Date
+    ) async -> [String: [Int]]? {
+        let dateFormat = ISO8601DateFormatter()
+        let safeAccount = GraphQLText.string(accountId)
+        let expanded = hosts.flatMap { [$0, "www." + $0] }
+        let hostList = expanded.map { "\"\(GraphQLText.string($0))\"" }.joined(separator: ",")
+        let query = """
+        { viewer { accounts(filter:{accountTag:"\(safeAccount)"}) {
+          rumPageloadEventsAdaptiveGroups(limit:500, filter:{
+            datetime_geq:"\(dateFormat.string(from: from))",
+            datetime_lt:"\(dateFormat.string(from: to))",
+            requestHost_in:[\(hostList)]
+          }) { dimensions { requestHost date } sum { visits } }
+        } } }
+        """
+        var request = URLRequest(url: URL(string: "https://api.cloudflare.com/client/v4/graphql")!, timeoutInterval: 12)
+        request.httpMethod = "POST"
+        request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        guard let body = try? JSONEncoder().encode(["query": query]) else { return nil }
+        request.httpBody = body
+        guard let (data, response) = try? await secureSession.data(for: request),
+              let http = response as? HTTPURLResponse, http.statusCode == 200,
+              let envelope = try? JSONDecoder().decode(DailyEnvelope.self, from: data),
+              let rows = envelope.data?.viewer.accounts.first?.rumPageloadEventsAdaptiveGroups else {
+            return nil
+        }
+        let dayFmt = DateFormatter()
+        dayFmt.calendar = calendar
+        dayFmt.timeZone = calendar.timeZone
+        dayFmt.locale = Locale(identifier: "en_US_POSIX")
+        dayFmt.dateFormat = "yyyy-MM-dd"
+        let dayKeys = (0..<7).map { offset -> String in
+            let d = calendar.date(byAdding: .day, value: offset - 6, to: today)!
+            return dayFmt.string(from: d)
+        }
+        let dayIndex = Dictionary(uniqueKeysWithValues: dayKeys.enumerated().map { ($0.element, $0.offset) })
+        var result = Dictionary(uniqueKeysWithValues: hosts.map { ($0, Array(repeating: 0, count: 7)) })
+        for row in rows {
+            let host = row.dimensions.requestHost.lowercased()
+            let canonical = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+            guard result[canonical] != nil, let idx = dayIndex[row.dimensions.date] else { continue }
+            let rounded = row.sum.visits.rounded()
+            guard rounded.isFinite, rounded >= 0, rounded < Double(Int.max) else { continue }
+            result[canonical]?[idx] += Int(rounded)
+        }
+        return result
     }
 
     private struct Envelope: Decodable {

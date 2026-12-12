@@ -247,12 +247,15 @@ enum SiteDetector {
 @MainActor final class VisitsModel: ObservableObject {
     @Published private(set) var snapshot: Snapshot?
     @Published private(set) var status = "Connecting"
+    // RFO2: Live refresh state and newly arrived per-site visit deltas for micro-celebration animations.
+    @Published private(set) var isRefreshing = false
+    @Published private(set) var recentDeltas: [UUID: Int] = [:]
     let siteStore: SiteStore
 
     private var lastFetched: Snapshot?
-    private var refreshing = false
     private var refreshInterval: TimeInterval = 300
     private var timer: Timer?
+    private var deltaClearTask: Task<Void, Never>?
     private var sitesObserver: AnyCancellable?
     private var wakeObserver: NSObjectProtocol?
     private var dayObserver: NSObjectProtocol?
@@ -269,6 +272,40 @@ enum SiteDetector {
         siteStore.enabledSites.reduce(0) { $0 + (snapshot?.reading(for: $1)?.today ?? 0) }
     }
 
+    // RFO2: Aggregate all-time total across all enabled sites.
+    var totalAllTime: Int {
+        siteStore.enabledSites.reduce(0) { $0 + (snapshot?.reading(for: $1)?.allTime ?? 0) }
+    }
+
+    // RFO2: Aggregate yesterday total across enabled sites that have 7-day history.
+    var totalYesterday: Int? {
+        let values = siteStore.enabledSites.compactMap { snapshot?.reading(for: $0)?.yesterday }
+        guard !values.isEmpty else { return nil }
+        return values.reduce(0, +)
+    }
+
+    // RFO2: Portfolio-wide day-over-day percent change comparing today vs yesterday.
+    var portfolioDeltaPercent: Int? {
+        guard let yesterday = totalYesterday, yesterday > 0 else { return nil }
+        let pct = (Double(totalToday - yesterday) / Double(yesterday)) * 100.0
+        return Int(pct.rounded())
+    }
+
+    // RFO2: Aggregate 7-day daily sparkline across all enabled sites.
+    var portfolioDailyHistory: [Int] {
+        var combined = Array(repeating: 0, count: 7)
+        var anyData = false
+        for site in siteStore.enabledSites {
+            if let series = snapshot?.reading(for: site)?.dailyHistory, series.count == 7 {
+                anyData = true
+                for i in 0..<7 { combined[i] += series[i] }
+            }
+        }
+        return anyData ? combined : []
+    }
+
+
+
     init(siteStore: SiteStore) {
         self.siteStore = siteStore
         self.sitesObserver = siteStore.$sites.dropFirst().sink { [weak self] _ in
@@ -278,6 +315,7 @@ enum SiteDetector {
 
     isolated deinit {
         timer?.invalidate()
+        deltaClearTask?.cancel()
         if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
         if let dayObserver { NotificationCenter.default.removeObserver(dayObserver) }
     }
@@ -320,23 +358,52 @@ enum SiteDetector {
     }
 
     func refresh() {
-        guard !refreshing else { return }
+        guard !isRefreshing else { return }
         let activeSites = siteStore.enabledSites
         if activeSites.isEmpty {
             status = "Add a website in Settings"
             return
         }
-        refreshing = true
+        isRefreshing = true
+        let priorSnapshot = snapshot
         if let snapshot, !Analytics.calendar.isDateInToday(snapshot.day) { self.snapshot = nil }
         Task {
-            defer { refreshing = false }
+            defer { isRefreshing = false }
             do {
                 let fresh = try await Analytics.fetch(sites: activeSites, previous: lastFetched)
                 lastFetched = fresh
-                withAnimation(.easeOut(duration: 0.28)) {
+
+                // RFO2: Detect newly arrived visits since previous snapshot on the same day for live +N badges.
+                var incomingDeltas: [UUID: Int] = [:]
+                if let priorSnapshot, Analytics.calendar.isDateInToday(priorSnapshot.day) {
+                    for site in activeSites {
+                        if let oldToday = priorSnapshot.reading(for: site)?.today,
+                           let newToday = fresh.reading(for: site)?.today,
+                           newToday > oldToday {
+                            incomingDeltas[site.id] = newToday - oldToday
+                        }
+                    }
+                }
+
+                withAnimation(.spring(response: 0.42, dampingFraction: 0.84)) {
                     snapshot = fresh
                     status = "Updated " + fresh.fetched.formatted(.dateTime.hour().minute())
+                    if !incomingDeltas.isEmpty {
+                        recentDeltas = incomingDeltas
+                    }
                 }
+
+                if !incomingDeltas.isEmpty {
+                    deltaClearTask?.cancel()
+                    deltaClearTask = Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(6))
+                        guard !Task.isCancelled else { return }
+                        withAnimation(.easeOut(duration: 0.45)) {
+                            self.recentDeltas = [:]
+                        }
+                    }
+                }
+
                 try? FileManager.default.createDirectory(at: Self.cache.deletingLastPathComponent(), withIntermediateDirectories: true)
                 if let bytes = try? JSONEncoder().encode(fresh) { try? bytes.write(to: Self.cache, options: .atomic) }
             } catch AnalyticsError.noCredentials {

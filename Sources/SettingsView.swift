@@ -257,6 +257,25 @@ struct SettingsView: View {
     @State private var showAdvancedGA = false
     @State private var googleAuth = GoogleSignInCoordinator()
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
+    // RFO2: Wallpaper backdrop selector for testing Liquid Glass contrast in the live preview.
+    @State private var previewBackdrop: PreviewBackdrop = .aurora
+
+    enum PreviewBackdrop: String, CaseIterable, Identifiable {
+        case aurora = "Aurora"
+        case dusk = "Dusk"
+        case light = "Light"
+        case midnight = "Midnight"
+        var id: String { rawValue }
+
+        var colors: [Color] {
+            switch self {
+            case .aurora: [Color.indigo.opacity(0.65), Color.teal.opacity(0.45), Color.cyan.opacity(0.32)]
+            case .dusk: [Color.purple.opacity(0.55), Color.pink.opacity(0.42), Color.orange.opacity(0.35)]
+            case .light: [Color(red: 0.88, green: 0.92, blue: 0.98), Color(red: 0.95, green: 0.94, blue: 0.98)]
+            case .midnight: [Color(red: 0.05, green: 0.06, blue: 0.10), Color(red: 0.11, green: 0.14, blue: 0.22)]
+            }
+        }
+    }
 
     enum SettingsTab: Hashable {
         case websites, connections, appearance
@@ -289,12 +308,13 @@ struct SettingsView: View {
     // MARK: - Tab 1: Websites
 
     private var websitesTab: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        let accent = preferences.settings.accent.color
+        return VStack(alignment: .leading, spacing: 14) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Tracked Websites")
                         .font(.title3.weight(.semibold))
-                    Text("Every enabled site appears live on your desktop tile.")
+                    Text("Every enabled site appears live on your desktop tile and menu bar dashboard.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
@@ -305,6 +325,15 @@ struct SettingsView: View {
                     Label("Add Website", systemImage: "plus")
                 }
                 .buttonStyle(.borderedProminent)
+            }
+
+            // RFO2: Portfolio KPI summary cards at the top of the Websites tab.
+            if !siteStore.sites.isEmpty {
+                HStack(spacing: 10) {
+                    portfolioCard(title: "TODAY", value: model.totalToday.formatted(), accent: accent, delta: model.portfolioDeltaPercent)
+                    portfolioCard(title: "ALL TIME", value: model.totalAllTime.formatted(), accent: nil, delta: nil)
+                    portfolioCard(title: "ACTIVE SITES", value: "\(siteStore.enabledSites.count) / \(siteStore.sites.count)", accent: nil, delta: nil)
+                }
             }
 
             if siteStore.sites.isEmpty {
@@ -342,7 +371,9 @@ struct SettingsView: View {
                                 }
                                 HStack(spacing: 8) {
                                     Text(site.source.displayName)
-                                    if let date = reading?.historyFrom {
+                                    if let sevenDay = reading?.sevenDayTotal {
+                                        Text("· \(sevenDay.formatted()) last 7d")
+                                    } else if let date = reading?.historyFrom {
                                         Text("· History since \(date.formatted(date: .abbreviated, time: .omitted))")
                                     } else if let err = reading?.error {
                                         Text("· \(err)").foregroundStyle(.orange)
@@ -354,6 +385,11 @@ struct SettingsView: View {
 
                             Spacer()
 
+                            if let history = reading?.dailyHistory, history.count >= 2 {
+                                SparklineView(values: history, color: accent)
+                                    .frame(width: 54, height: 20)
+                            }
+
                             if let reading {
                                 VStack(alignment: .trailing, spacing: 1) {
                                     Text("\(reading.today.formatted()) today")
@@ -364,9 +400,15 @@ struct SettingsView: View {
                                         .foregroundStyle(.secondary)
                                         .monospacedDigit()
                                 }
+                                .frame(minWidth: 92, alignment: .trailing)
                             }
 
                             HStack(spacing: 2) {
+                                Button {
+                                    if let url = URL(string: "https://\(site.host)") { NSWorkspace.shared.open(url) }
+                                } label: { Image(systemName: "arrow.up.right.square") }
+                                    .buttonStyle(.borderless)
+                                    .help("Open https://\(site.host)")
                                 Button { siteStore.moveUp(id: site.id) } label: { Image(systemName: "chevron.up") }
                                     .buttonStyle(.borderless)
                                     .help("Move up")
@@ -389,10 +431,44 @@ struct SettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
+                Picker("Sort", selection: $preferences.settings.sortOrder) {
+                    ForEach(TileSortOrder.allCases) { order in
+                        Text(order.rawValue).tag(order)
+                    }
+                }
+                .frame(width: 195)
                 Button("Refresh Now") { model.refresh() }
             }
         }
         .padding(20)
+    }
+
+    // RFO2: Compact KPI summary card for the Websites tab header.
+    private func portfolioCard(title: String, value: String, accent: Color?, delta: Int?) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(.secondary)
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(value)
+                    .font(.title3.weight(.bold))
+                    .monospacedDigit()
+                    .foregroundStyle(accent ?? .primary)
+                if let delta {
+                    let up = delta >= 0
+                    Text("\(up ? "▲" : "▼")\(abs(delta))%")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(up ? Color.green : Color.orange)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background((up ? Color.green : Color.orange).opacity(0.14), in: Capsule())
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     // MARK: - Tab 2: Sign In & Connections
@@ -713,17 +789,24 @@ struct SettingsView: View {
     private var appearanceTab: some View {
         HStack(alignment: .top, spacing: 0) {
             Form {
-                Section("Quick Apple Presets") {
+                Section("Curated Themes") {
                     LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
                         ForEach(TilePreset.allCases) { preset in
                             Button {
-                                preferences.settings.apply(preset)
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    preferences.settings.apply(preset)
+                                }
                             } label: {
                                 HStack(spacing: 6) {
-                                    Circle()
-                                        .fill(preset.background.color)
-                                        .overlay(Circle().stroke(preset.foreground.color.opacity(0.4), lineWidth: 1))
-                                        .frame(width: 12, height: 12)
+                                    ZStack {
+                                        Circle()
+                                            .fill(preset.background.color)
+                                            .overlay(Circle().stroke(preset.foreground.color.opacity(0.4), lineWidth: 1))
+                                            .frame(width: 13, height: 13)
+                                        Circle()
+                                            .fill(preset.accent.color)
+                                            .frame(width: 5.5, height: 5.5)
+                                    }
                                     Text(preset.rawValue)
                                         .font(.caption.weight(.semibold))
                                         .lineLimit(1)
@@ -735,7 +818,19 @@ struct SettingsView: View {
                         }
                     }
                 }
-                Section("Appearance") {
+                Section("Layout & Telemetry") {
+                    Picker("Layout Style", selection: $preferences.settings.layoutStyle) {
+                        ForEach(TileLayoutStyle.allCases) { style in Text(style.rawValue).tag(style) }
+                    }
+                    .pickerStyle(.segmented)
+                    Toggle("7-day sparklines", isOn: $preferences.settings.showSparklines)
+                        .toggleStyle(.switch)
+                    Toggle("Traffic momentum bars", isOn: $preferences.settings.showTrafficBars)
+                        .toggleStyle(.switch)
+                    Toggle("Yesterday delta badges", isOn: $preferences.settings.showDeltas)
+                        .toggleStyle(.switch)
+                }
+                Section("Surface & Typography") {
                     Toggle("Liquid Glass", isOn: $preferences.settings.glass)
                         .toggleStyle(.switch)
                     VStack(alignment: .leading, spacing: 4) {
@@ -758,8 +853,11 @@ struct SettingsView: View {
                     }
                     ColorPicker("Background color", selection: color(\.background), supportsOpacity: false)
                     ColorPicker("Text color", selection: color(\.foreground), supportsOpacity: false)
+                    ColorPicker("Accent color", selection: color(\.accent), supportsOpacity: false)
                 }
                 Section("Desktop Tile, Dock & Menu Bar") {
+                    Toggle("Pin above windows (Floating HUD)", isOn: $preferences.settings.floatAboveWindows)
+                        .toggleStyle(.switch)
                     Toggle("Lock position", isOn: $preferences.settings.locked)
                         .toggleStyle(.switch)
                     Toggle("Lock resizing", isOn: $preferences.settings.resizingLocked)
@@ -794,17 +892,27 @@ struct SettingsView: View {
             }
             .formStyle(.grouped)
             .scrollContentBackground(.hidden)
-            .frame(width: 340)
+            .frame(width: 350)
 
             Divider()
 
             VStack(alignment: .leading, spacing: 14) {
-                Label("Desktop Preview", systemImage: "rectangle.on.rectangle")
-                    .font(.headline)
+                HStack {
+                    Label("Desktop Preview", systemImage: "rectangle.on.rectangle")
+                        .font(.headline)
+                    Spacer()
+                    Picker("", selection: $previewBackdrop) {
+                        ForEach(PreviewBackdrop.allCases) { bg in Text(bg.rawValue).tag(bg) }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .frame(width: 215)
+                }
                 preview
                 Text(preferences.settings.resizingLocked
                      ? "Resizing is locked. Unlock it to drag any edge or corner on the desktop."
-                     : "Drag an edge or corner of the desktop tile to resize it.")
+                     : "Drag an edge or corner of the desktop tile to resize it. Click TODAY or ALL TIME to sort live.")
                 .foregroundStyle(.secondary)
                 .font(.callout)
                 .fixedSize(horizontal: false, vertical: true)
@@ -818,6 +926,11 @@ struct SettingsView: View {
                         settings.font = original.font
                         settings.background = original.background
                         settings.foreground = original.foreground
+                        settings.accent = original.accent
+                        settings.layoutStyle = original.layoutStyle
+                        settings.showSparklines = original.showSparklines
+                        settings.showTrafficBars = original.showTrafficBars
+                        settings.showDeltas = original.showDeltas
                         preferences.settings = settings
                     }
                     Spacer()
@@ -835,7 +948,7 @@ struct SettingsView: View {
             let size = preferences.settings.size
             let scale = min(1, geometry.size.width / size.width, geometry.size.height / size.height)
             ZStack {
-                LinearGradient(colors: [Color.indigo.opacity(0.46), Color.teal.opacity(0.38), Color.cyan.opacity(0.25)],
+                LinearGradient(colors: previewBackdrop.colors,
                                startPoint: .topLeading, endPoint: .bottomTrailing)
                     .clipShape(.rect(cornerRadius: 16))
                 TileView(model: model, siteStore: siteStore, settings: preferences.settings, showHandle: false)
@@ -846,7 +959,7 @@ struct SettingsView: View {
             .clipped()
             .allowsHitTesting(false)
         }
-        .frame(height: 205)
+        .frame(height: 235)
     }
 
     private func color(_ path: WritableKeyPath<TileSettings, RGBColor>) -> Binding<Color> {

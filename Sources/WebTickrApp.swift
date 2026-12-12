@@ -118,7 +118,11 @@ final class ResizeSurface: NSView {
     private var dragSurface: DragSurface!
     private var resizeSurface: ResizeSurface!
     private var statusItem: NSStatusItem?
+    // RFO2: Left-click opens the interactive Command Center popover; right-click opens the quick menu.
+    private var statusMenu: NSMenu?
+    private var statusPopover: NSPopover?
     private var hideDockIconItem: NSMenuItem!
+    private var floatItem: NSMenuItem!
     private var moveItem: NSMenuItem!
     private var lockItem: NSMenuItem!
     private var resetItem: NSMenuItem!
@@ -254,10 +258,16 @@ final class ResizeSurface: NSView {
             .withSymbolConfiguration(symbolConfig)
         heartbeat?.isTemplate = true
         item.button?.image = heartbeat
-        item.button?.toolTip = "WebTickr"
+        item.button?.toolTip = "WebTickr — Click for Dashboard, Right-Click for Menu"
+        // RFO2: Handle left-click (popover dashboard) and right-click (classic NSMenu).
+        item.button?.target = self
+        item.button?.action = #selector(handleStatusItemClick(_:))
+        item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+
         let menu = NSMenu()
         menu.addItem(withTitle: "Websites & Settings…", action: #selector(showSettings), keyEquivalent: ",")
         hideDockIconItem = menu.addItem(withTitle: "Hide Dock Icon", action: #selector(toggleDockIcon), keyEquivalent: "")
+        floatItem = menu.addItem(withTitle: "Pin Tile Above Windows", action: #selector(toggleFloatAboveWindows), keyEquivalent: "")
         menu.addItem(withTitle: "Refresh Counts", action: #selector(refresh), keyEquivalent: "r")
         menu.addItem(.separator())
         moveItem = menu.addItem(withTitle: "Move or Resize…", action: #selector(toggleMoveMode), keyEquivalent: "")
@@ -270,8 +280,49 @@ final class ResizeSurface: NSView {
         menu.addItem(withTitle: "Quit WebTickr", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         for entry in menu.items.dropLast() where !entry.isSeparatorItem { entry.target = self }
         menu.autoenablesItems = false
-        item.menu = menu
+        statusMenu = menu
         statusItem = item
+    }
+
+    // RFO2: Opens the Command Center popover on left-click or pops the utility menu on right-click.
+    @objc private func handleStatusItemClick(_ sender: NSStatusBarButton) {
+        let event = NSApp.currentEvent
+        if event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true {
+            statusPopover?.performClose(nil)
+            if let menu = statusMenu {
+                statusItem?.menu = menu
+                sender.performClick(nil)
+                statusItem?.menu = nil
+            }
+            return
+        }
+        toggleStatusPopover(relativeTo: sender)
+    }
+
+    // RFO2: Lazily creates and toggles the interactive Menu Bar Command Center popover.
+    private func toggleStatusPopover(relativeTo button: NSStatusBarButton) {
+        if let popover = statusPopover, popover.isShown {
+            popover.performClose(nil)
+            return
+        }
+        if statusPopover == nil {
+            let popover = NSPopover()
+            popover.behavior = .transient
+            popover.animates = true
+            let root = MenuBarPopoverView(
+                model: model,
+                siteStore: siteStore,
+                preferences: preferences,
+                openSettings: { [weak self] in self?.showSettings() },
+                toggleMoveMode: { [weak self] in self?.toggleMoveMode() },
+                resetPosition: { [weak self] in self?.resetPosition() },
+                closePopover: { [weak self] in self?.statusPopover?.performClose(nil) }
+            )
+            popover.contentViewController = NSHostingController(rootView: root)
+            statusPopover = popover
+        }
+        statusPopover?.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        statusPopover?.contentViewController?.view.window?.makeKey()
     }
 
     private func applyActivationPolicy(hideDockIcon: Bool) {
@@ -297,6 +348,7 @@ final class ResizeSurface: NSView {
     private func apply(_ settings: TileSettings) {
         applyActivationPolicy(hideDockIcon: settings.hideDockIcon)
         hideDockIconItem.state = settings.hideDockIcon ? .on : .off
+        floatItem.state = settings.floatAboveWindows ? .on : .off
         model.updateRefreshInterval(seconds: settings.refreshIntervalSeconds)
         updateStatusBarBadge()
         if tile.frame.size != settings.size {
@@ -311,6 +363,8 @@ final class ResizeSurface: NSView {
         }
 
         if settings.locked && settings.resizingLocked && moving { setMoveMode(false) }
+        // RFO2: Respect floating HUD pin setting alongside interactive move mode.
+        tile.level = (moving || settings.floatAboveWindows) ? .floating : desktopLevel
         dragSurface.isHidden = settings.locked
         resizeSurface.isHidden = settings.resizingLocked
         lockItem.title = settings.locked && settings.resizingLocked ? "Unlock Tile" : "Lock Tile"
@@ -370,7 +424,7 @@ final class ResizeSurface: NSView {
     private func setMoveMode(_ enabled: Bool) {
         moving = enabled
         moveItem.title = moving ? "Finish Moving or Resizing" : "Move or Resize…"
-        tile.level = moving ? .floating : desktopLevel
+        tile.level = (moving || preferences.settings.floatAboveWindows) ? .floating : desktopLevel
         updateHandles()
         tile.orderFrontRegardless()
     }
@@ -386,6 +440,11 @@ final class ResizeSurface: NSView {
 
     @objc private func toggleDockIcon() {
         preferences.settings.hideDockIcon.toggle()
+    }
+
+    // RFO2: Toggles floating HUD mode from the status bar menu.
+    @objc private func toggleFloatAboveWindows() {
+        preferences.settings.floatAboveWindows.toggle()
     }
 
     @objc private func toggleLock() {
