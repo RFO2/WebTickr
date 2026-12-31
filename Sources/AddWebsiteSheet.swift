@@ -616,7 +616,11 @@ struct AddWebsiteSheet: View {
             defer { gaLoading = false }
             do {
                 let props = try await Analytics.discoverGA4Properties(accessToken: token)
-                _ = Analytics.saveGoogleToken(token)
+                // RFO2: Abort connection state update if Keychain persistence fails.
+                guard Analytics.saveGoogleToken(token) else {
+                    gaError = AnalyticsError.tokenPersistenceFailed("Google Analytics").localizedDescription
+                    return
+                }
                 gaConnected = true
                 gaToken = ""
                 showGASetupOptions = false
@@ -639,7 +643,13 @@ struct AddWebsiteSheet: View {
 
     private func addGoogleAnalyticsSite() {
         let token = gaToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !token.isEmpty { _ = Analytics.saveGoogleToken(token) }
+        if !token.isEmpty {
+            // RFO2: Do not upsert site or dismiss sheet if Keychain persistence fails.
+            guard Analytics.saveGoogleToken(token) else {
+                gaError = AnalyticsError.tokenPersistenceFailed("Google Analytics").localizedDescription
+                return
+            }
+        }
         let host = TrackedSite.normalizeHost(urlInput)
         let propID = gaPropertyId.trimmingCharacters(in: .whitespacesAndNewlines)
         store.upsert(TrackedSite(

@@ -490,15 +490,17 @@ struct Analytics {
         throw AnalyticsError.noCredentials
     }
 
-    static func saveToken(_ token: String) -> Bool {
-        saveCloudflareTokens(accessToken: token, refreshToken: nil, expiresIn: nil, authMode: .staticToken)
+    // RFO2: Defaulted store parameter keeps Keychain behavior while enabling offline failure tests.
+    static func saveToken(_ token: String, store: any CredentialStore = KeychainCredentialStore()) -> Bool {
+        saveCloudflareTokens(accessToken: token, refreshToken: nil, expiresIn: nil, authMode: .staticToken, store: store)
     }
 
     static func saveCloudflareTokens(
         accessToken: String,
         refreshToken: String?,
         expiresIn: Int?,
-        authMode: CredentialAuthMode = .oauth
+        authMode: CredentialAuthMode = .oauth,
+        store: any CredentialStore = KeychainCredentialStore()
     ) -> Bool {
         do {
             try saveProviderTokens(
@@ -506,7 +508,8 @@ struct Analytics {
                 accessToken: accessToken,
                 refreshToken: refreshToken,
                 expiresIn: expiresIn,
-                authMode: authMode
+                authMode: authMode,
+                store: store
             )
             return true
         } catch {
@@ -575,15 +578,17 @@ struct Analytics {
         }
     }
 
-    static func saveGoogleToken(_ token: String) -> Bool {
-        saveGoogleTokens(accessToken: token, refreshToken: nil, expiresIn: nil, authMode: .staticToken)
+    // RFO2: Defaulted store parameter keeps Keychain behavior while enabling offline failure tests.
+    static func saveGoogleToken(_ token: String, store: any CredentialStore = KeychainCredentialStore()) -> Bool {
+        saveGoogleTokens(accessToken: token, refreshToken: nil, expiresIn: nil, authMode: .staticToken, store: store)
     }
 
     static func saveGoogleTokens(
         accessToken: String,
         refreshToken: String?,
         expiresIn: Int?,
-        authMode: CredentialAuthMode = .oauth
+        authMode: CredentialAuthMode = .oauth,
+        store: any CredentialStore = KeychainCredentialStore()
     ) -> Bool {
         do {
             try saveProviderTokens(
@@ -591,7 +596,8 @@ struct Analytics {
                 accessToken: accessToken,
                 refreshToken: refreshToken,
                 expiresIn: expiresIn,
-                authMode: authMode
+                authMode: authMode,
+                store: store
             )
             return true
         } catch {

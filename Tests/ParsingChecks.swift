@@ -205,6 +205,59 @@ final class BoolLatch: @unchecked Sendable {
         check(rollbackStore.readDouble(for: "WebTickrCloudflareTokenExpiresAt") == savedExpiry, "rollback restores prior expiry")
         check(rollbackStore.readString(for: Analytics.cfAuthModeKey) == CredentialAuthMode.oauth.rawValue, "rollback restores prior auth mode")
 
+        // RFO2: Static saveToken / saveGoogleToken wrappers return false on persistence failure and preserve prior state.
+        let cfWrapperStore = InMemoryCredentialStore()
+        check(
+            Analytics.saveCloudflareTokens(
+                accessToken: "cf-prior-access",
+                refreshToken: "cf-prior-refresh",
+                expiresIn: 3600,
+                authMode: .oauth,
+                store: cfWrapperStore
+            ),
+            "saveCloudflareTokens seeds prior OAuth state"
+        )
+        let cfPriorExpiry = cfWrapperStore.readDouble(for: "WebTickrCloudflareTokenExpiresAt")
+        cfWrapperStore.failSaveKeys = [.cloudflareAccess]
+        check(!Analytics.saveToken("cf-new-static", store: cfWrapperStore), "saveToken returns false when access write fails")
+        check(cfWrapperStore.readSecret(for: .cloudflareAccess) == "cf-prior-access", "saveToken preserves prior access token on write failure")
+        check(cfWrapperStore.readSecret(for: .cloudflareRefresh) == "cf-prior-refresh", "saveToken preserves prior refresh token on write failure")
+        check(cfWrapperStore.readDouble(for: "WebTickrCloudflareTokenExpiresAt") == cfPriorExpiry, "saveToken preserves prior expiry on write failure")
+        check(cfWrapperStore.readString(for: Analytics.cfAuthModeKey) == CredentialAuthMode.oauth.rawValue, "saveToken preserves prior auth mode on write failure")
+        cfWrapperStore.failSaveKeys = []
+        cfWrapperStore.failDeleteKeys = [.cloudflareRefresh]
+        check(!Analytics.saveToken("cf-new-static", store: cfWrapperStore), "saveToken returns false when stale refresh delete fails")
+        check(cfWrapperStore.readSecret(for: .cloudflareAccess) == "cf-prior-access", "saveToken rolls back access token on refresh delete failure")
+        check(cfWrapperStore.readSecret(for: .cloudflareRefresh) == "cf-prior-refresh", "saveToken preserves prior refresh token on refresh delete failure")
+        check(cfWrapperStore.readDouble(for: "WebTickrCloudflareTokenExpiresAt") == cfPriorExpiry, "saveToken rolls back expiry on refresh delete failure")
+        check(cfWrapperStore.readString(for: Analytics.cfAuthModeKey) == CredentialAuthMode.oauth.rawValue, "saveToken rolls back auth mode on refresh delete failure")
+
+        let gaWrapperStore = InMemoryCredentialStore()
+        check(
+            Analytics.saveGoogleTokens(
+                accessToken: "ga-prior-access",
+                refreshToken: "ga-prior-refresh",
+                expiresIn: 3600,
+                authMode: .oauth,
+                store: gaWrapperStore
+            ),
+            "saveGoogleTokens seeds prior OAuth state"
+        )
+        let gaPriorExpiry = gaWrapperStore.readDouble(for: "WebTickrGoogleTokenExpiresAt")
+        gaWrapperStore.failSaveKeys = [.googleAccess]
+        check(!Analytics.saveGoogleToken("ga-new-static", store: gaWrapperStore), "saveGoogleToken returns false when access write fails")
+        check(gaWrapperStore.readSecret(for: .googleAccess) == "ga-prior-access", "saveGoogleToken preserves prior access token on write failure")
+        check(gaWrapperStore.readSecret(for: .googleRefresh) == "ga-prior-refresh", "saveGoogleToken preserves prior refresh token on write failure")
+        check(gaWrapperStore.readDouble(for: "WebTickrGoogleTokenExpiresAt") == gaPriorExpiry, "saveGoogleToken preserves prior expiry on write failure")
+        check(gaWrapperStore.readString(for: Analytics.gaAuthModeKey) == CredentialAuthMode.oauth.rawValue, "saveGoogleToken preserves prior auth mode on write failure")
+        gaWrapperStore.failSaveKeys = []
+        gaWrapperStore.failDeleteKeys = [.googleRefresh]
+        check(!Analytics.saveGoogleToken("ga-new-static", store: gaWrapperStore), "saveGoogleToken returns false when stale refresh delete fails")
+        check(gaWrapperStore.readSecret(for: .googleAccess) == "ga-prior-access", "saveGoogleToken rolls back access token on refresh delete failure")
+        check(gaWrapperStore.readSecret(for: .googleRefresh) == "ga-prior-refresh", "saveGoogleToken preserves prior refresh token on refresh delete failure")
+        check(gaWrapperStore.readDouble(for: "WebTickrGoogleTokenExpiresAt") == gaPriorExpiry, "saveGoogleToken rolls back expiry on refresh delete failure")
+        check(gaWrapperStore.readString(for: Analytics.gaAuthModeKey) == CredentialAuthMode.oauth.rawValue, "saveGoogleToken rolls back auth mode on refresh delete failure")
+
         // RFO2: Failed rotated refresh persistence during OAuth refresh throws tokenPersistenceFailed and rolls back.
         rollbackStore.failDeleteKeys = []
         rollbackStore.failSaveKeys = [.cloudflareRefresh]
