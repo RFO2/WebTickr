@@ -70,6 +70,18 @@ struct Snapshot: Codable, Sendable {
         let dates = readings.values.compactMap(\.historyFrom)
         return dates.min() ?? historyFrom
     }
+
+    // RFO2: Distinct non-empty per-site errors recorded during the most recent fetch.
+    var siteErrors: [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for reading in readings.values {
+            guard let err = reading.error?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !err.isEmpty, seen.insert(err).inserted else { continue }
+            result.append(err)
+        }
+        return result
+    }
 }
 
 struct DiscoveredCloudflareSite: Identifiable, Hashable, Sendable {
@@ -85,18 +97,151 @@ struct DiscoveredGA4Property: Identifiable, Hashable, Sendable {
     let accountName: String
 }
 
-enum AnalyticsError: LocalizedError {
+// RFO2: Distinguishes static API tokens from OAuth sessions so static tokens never trigger OAuth refresh.
+enum CredentialAuthMode: String, Codable, Equatable, Sendable {
+    case staticToken
+    case oauth
+}
+
+// RFO2: Identifies which analytics provider owns a credential slot.
+enum AnalyticsProvider: String, Equatable, Sendable {
+    case cloudflare
+    case google
+
+    var displayName: String {
+        switch self {
+        case .cloudflare: "Cloudflare"
+        case .google: "Google Analytics"
+        }
+    }
+}
+
+// RFO2: Logical credential slots used by Keychain and in-memory test stores.
+enum CredentialSecretKey: String, Equatable, CaseIterable, Sendable {
+    case cloudflareAccess
+    case cloudflareRefresh
+    case googleAccess
+    case googleRefresh
+}
+
+// RFO2: Abstracts secret and auth-metadata persistence so credential flows are unit-testable without live Keychain.
+protocol CredentialStore {
+    func readSecret(for key: CredentialSecretKey) -> String?
+    func saveSecret(_ value: String, for key: CredentialSecretKey) -> Bool
+    func deleteSecret(for key: CredentialSecretKey) -> Bool
+    func readDouble(for key: String) -> Double
+    func setDouble(_ value: Double, for key: String)
+    func readString(for key: String) -> String?
+    func setString(_ value: String, for key: String)
+    func removeValue(for key: String)
+}
+
+// RFO2: Production Keychain and UserDefaults backing store for analytics credentials.
+struct KeychainCredentialStore: CredentialStore, Sendable {
+    private static func query(for key: CredentialSecretKey) -> [String: Any] {
+        switch key {
+        case .cloudflareAccess:
+            [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: "Website Visits Cloudflare",
+                kSecAttrAccount as String: "analytics"
+            ]
+        case .cloudflareRefresh:
+            [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: "Website Visits Cloudflare",
+                kSecAttrAccount as String: "analytics_refresh_token"
+            ]
+        case .googleAccess:
+            [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: "WebTickr Google Analytics",
+                kSecAttrAccount as String: "ga4_access_token"
+            ]
+        case .googleRefresh:
+            [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: "WebTickr Google Analytics",
+                kSecAttrAccount as String: "ga4_refresh_token"
+            ]
+        }
+    }
+
+    func readSecret(for key: CredentialSecretKey) -> String? {
+        var q = Self.query(for: key)
+        q[kSecReturnData as String] = true
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(q as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    func saveSecret(_ value: String, for key: CredentialSecretKey) -> Bool {
+        let query = Self.query(for: key)
+        let data = Data(value.utf8)
+        let attrs: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        ]
+        let status = SecItemUpdate(query as CFDictionary, attrs as CFDictionary)
+        if status == errSecSuccess { return true }
+        guard status == errSecItemNotFound else { return false }
+        var item = query
+        item[kSecValueData as String] = data
+        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
+    }
+
+    func deleteSecret(for key: CredentialSecretKey) -> Bool {
+        let status = SecItemDelete(Self.query(for: key) as CFDictionary)
+        return status == errSecSuccess || status == errSecItemNotFound
+    }
+
+    func readDouble(for key: String) -> Double {
+        UserDefaults.standard.double(forKey: key)
+    }
+
+    func setDouble(_ value: Double, for key: String) {
+        UserDefaults.standard.set(value, forKey: key)
+    }
+
+    func readString(for key: String) -> String? {
+        UserDefaults.standard.string(forKey: key)
+    }
+
+    func setString(_ value: String, for key: String) {
+        UserDefaults.standard.set(value, forKey: key)
+    }
+
+    func removeValue(for key: String) {
+        UserDefaults.standard.removeObject(forKey: key)
+    }
+}
+
+enum AnalyticsError: LocalizedError, Equatable, Sendable {
     case noCredentials
     case rejected
+    // RFO2: Distinct error for expired/invalid OAuth refresh sessions requiring interactive sign-in.
+    case reauthRequired(String)
+    // RFO2: Distinct error when Keychain fails to persist refreshed or saved tokens atomically.
+    case tokenPersistenceFailed(String)
     case invalidData
     case noSitesFound
 
     var errorDescription: String? {
         switch self {
-        case .noCredentials: "No analytics token saved yet."
-        case .rejected: "Token was rejected. Double-check read-only analytics permissions."
-        case .invalidData: "Received an unexpected response from the analytics server."
-        case .noSitesFound: "Connected successfully, but no Web Analytics sites were found on this account."
+        case .noCredentials:
+            "No analytics token saved yet."
+        case .rejected:
+            "Token was rejected. Double-check read-only analytics permissions."
+        case let .reauthRequired(provider):
+            "\(provider) session expired. Please sign in again in Settings."
+        case let .tokenPersistenceFailed(provider):
+            "Couldn't save \(provider) credentials to Keychain."
+        case .invalidData:
+            "Received an unexpected response from the analytics server."
+        case .noSitesFound:
+            "Connected successfully, but no Web Analytics sites were found on this account."
         }
     }
 }
@@ -160,38 +305,231 @@ struct Analytics {
     ] }
 
     private static let cfExpiresAtKey = "WebTickrCloudflareTokenExpiresAt"
+    // RFO2: Tracks whether stored Cloudflare credentials came from a static token or an OAuth session.
+    static let cfAuthModeKey = "WebTickrCloudflareAuthMode"
     private static let gaExpiresAtKey = "WebTickrGoogleTokenExpiresAt"
+    // RFO2: Tracks whether stored Google credentials came from a static token or an OAuth session.
+    static let gaAuthModeKey = "WebTickrGoogleAuthMode"
 
-    static func saveToken(_ token: String) -> Bool {
-        saveCloudflareTokens(accessToken: token, refreshToken: nil, expiresIn: nil)
+    private static func keys(for provider: AnalyticsProvider) -> (
+        access: CredentialSecretKey,
+        refresh: CredentialSecretKey,
+        expiresAt: String,
+        authMode: String
+    ) {
+        switch provider {
+        case .cloudflare: (.cloudflareAccess, .cloudflareRefresh, cfExpiresAtKey, cfAuthModeKey)
+        case .google: (.googleAccess, .googleRefresh, gaExpiresAtKey, gaAuthModeKey)
+        }
     }
 
-    static func saveCloudflareTokens(accessToken: String, refreshToken: String?, expiresIn: Int?) -> Bool {
-        guard saveSecret(accessToken, query: cfCredential) else { return false }
-        if let refreshToken, !refreshToken.isEmpty {
-            _ = saveSecret(refreshToken, query: cfRefreshCredential)
+    // RFO2: Saves access/refresh tokens and auth mode atomically, rolling back to prior values on any write/delete failure.
+    static func saveProviderTokens(
+        provider: AnalyticsProvider,
+        accessToken: String,
+        refreshToken: String?,
+        expiresIn: Int?,
+        authMode: CredentialAuthMode,
+        now: Date = .now,
+        store: any CredentialStore = KeychainCredentialStore()
+    ) throws {
+        let slot = keys(for: provider)
+        let previousAccess = store.readSecret(for: slot.access)
+        let previousRefresh = store.readSecret(for: slot.refresh)
+        let previousExpiresAt = store.readDouble(for: slot.expiresAt)
+        let previousMode = store.readString(for: slot.authMode)
+
+        func rollback() {
+            if let previousAccess {
+                _ = store.saveSecret(previousAccess, for: slot.access)
+            } else {
+                _ = store.deleteSecret(for: slot.access)
+            }
+            if let previousRefresh {
+                _ = store.saveSecret(previousRefresh, for: slot.refresh)
+            } else {
+                _ = store.deleteSecret(for: slot.refresh)
+            }
+            if previousExpiresAt > 0 {
+                store.setDouble(previousExpiresAt, for: slot.expiresAt)
+            } else {
+                store.removeValue(for: slot.expiresAt)
+            }
+            if let previousMode {
+                store.setString(previousMode, for: slot.authMode)
+            } else {
+                store.removeValue(for: slot.authMode)
+            }
         }
-        if let expiresIn, expiresIn > 0 {
-            let expiry = Date().addingTimeInterval(TimeInterval(max(60, expiresIn - 120)))
-            UserDefaults.standard.set(expiry.timeIntervalSince1970, forKey: cfExpiresAtKey)
-        } else {
-            UserDefaults.standard.removeObject(forKey: cfExpiresAtKey)
+
+        guard store.saveSecret(accessToken, for: slot.access) else {
+            throw AnalyticsError.tokenPersistenceFailed(provider.displayName)
+        }
+
+        switch authMode {
+        case .staticToken:
+            guard store.deleteSecret(for: slot.refresh) else {
+                rollback()
+                throw AnalyticsError.tokenPersistenceFailed(provider.displayName)
+            }
+            store.removeValue(for: slot.expiresAt)
+            store.setString(CredentialAuthMode.staticToken.rawValue, for: slot.authMode)
+
+        case .oauth:
+            if let refreshToken, !refreshToken.isEmpty {
+                guard store.saveSecret(refreshToken, for: slot.refresh) else {
+                    rollback()
+                    throw AnalyticsError.tokenPersistenceFailed(provider.displayName)
+                }
+            }
+            if let expiresIn, expiresIn > 0 {
+                let expiry = now.addingTimeInterval(TimeInterval(max(60, expiresIn - 120)))
+                store.setDouble(expiry.timeIntervalSince1970, for: slot.expiresAt)
+            } else {
+                store.removeValue(for: slot.expiresAt)
+            }
+            store.setString(CredentialAuthMode.oauth.rawValue, for: slot.authMode)
+        }
+    }
+
+    // RFO2: Only OAuth sessions with a stored refresh token are eligible for token refresh.
+    static func canRefreshOAuth(
+        provider: AnalyticsProvider,
+        store: any CredentialStore = KeychainCredentialStore()
+    ) -> Bool {
+        let slot = keys(for: provider)
+        if let raw = store.readString(for: slot.authMode),
+           let mode = CredentialAuthMode(rawValue: raw) {
+            guard mode == .oauth else { return false }
+        }
+        guard let refresh = store.readSecret(for: slot.refresh), !refresh.isEmpty else {
+            return false
         }
         return true
     }
 
+    // RFO2: Shared OAuth refresh flow testable offline via injected credential store and HTTP sender.
+    static func refreshProviderAccessToken(
+        provider: AnalyticsProvider,
+        clientID: String,
+        tokenURL: URL,
+        store: any CredentialStore = KeychainCredentialStore(),
+        now: Date = .now,
+        send: (URLRequest) async throws -> (Data, HTTPURLResponse)
+    ) async throws -> String {
+        let slot = keys(for: provider)
+        if let raw = store.readString(for: slot.authMode),
+           let mode = CredentialAuthMode(rawValue: raw), mode != .oauth {
+            throw AnalyticsError.reauthRequired(provider.displayName)
+        }
+        guard let refreshToken = store.readSecret(for: slot.refresh), !refreshToken.isEmpty else {
+            throw AnalyticsError.reauthRequired(provider.displayName)
+        }
+        let trimmedClientID = clientID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedClientID.isEmpty else {
+            throw AnalyticsError.reauthRequired(provider.displayName)
+        }
+
+        var req = URLRequest(url: tokenURL, timeoutInterval: 12)
+        req.httpMethod = "POST"
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        var comps = URLComponents()
+        comps.queryItems = [
+            URLQueryItem(name: "client_id", value: trimmedClientID),
+            URLQueryItem(name: "refresh_token", value: refreshToken),
+            URLQueryItem(name: "grant_type", value: "refresh_token")
+        ]
+        req.httpBody = comps.percentEncodedQuery?.data(using: .utf8)
+
+        let (data, http) = try await send(req)
+        guard http.statusCode == 200 else {
+            throw AnalyticsError.reauthRequired(provider.displayName)
+        }
+        struct RefreshResponse: Decodable {
+            let access_token: String
+            let refresh_token: String?
+            let expires_in: Int?
+        }
+        let decoded: RefreshResponse
+        do {
+            decoded = try JSONDecoder().decode(RefreshResponse.self, from: data)
+        } catch {
+            throw AnalyticsError.invalidData
+        }
+        try saveProviderTokens(
+            provider: provider,
+            accessToken: decoded.access_token,
+            refreshToken: decoded.refresh_token,
+            expiresIn: decoded.expires_in,
+            authMode: .oauth,
+            now: now,
+            store: store
+        )
+        return decoded.access_token
+    }
+
+    // RFO2: Shared token resolver that never triggers OAuth refresh for static API tokens.
+    static func validAccessToken(
+        provider: AnalyticsProvider,
+        store: any CredentialStore = KeychainCredentialStore(),
+        now: Date = .now,
+        refresh: () async throws -> String
+    ) async throws -> String {
+        let slot = keys(for: provider)
+        let expiresAt = store.readDouble(for: slot.expiresAt)
+        let isExpired = expiresAt > 0 && now.timeIntervalSince1970 >= expiresAt
+        if !isExpired, let saved = store.readSecret(for: slot.access), !saved.isEmpty {
+            return saved
+        }
+        if canRefreshOAuth(provider: provider, store: store) {
+            return try await refresh()
+        }
+        if let saved = store.readSecret(for: slot.access), !saved.isEmpty {
+            return saved
+        }
+        throw AnalyticsError.noCredentials
+    }
+
+    static func saveToken(_ token: String) -> Bool {
+        saveCloudflareTokens(accessToken: token, refreshToken: nil, expiresIn: nil, authMode: .staticToken)
+    }
+
+    static func saveCloudflareTokens(
+        accessToken: String,
+        refreshToken: String?,
+        expiresIn: Int?,
+        authMode: CredentialAuthMode = .oauth
+    ) -> Bool {
+        do {
+            try saveProviderTokens(
+                provider: .cloudflare,
+                accessToken: accessToken,
+                refreshToken: refreshToken,
+                expiresIn: expiresIn,
+                authMode: authMode
+            )
+            return true
+        } catch {
+            return false
+        }
+    }
+
     static func hasCloudflareToken() -> Bool {
-        readSecret(query: cfCredential) != nil || readSecret(query: cfRefreshCredential) != nil
+        let store = KeychainCredentialStore()
+        if let access = store.readSecret(for: .cloudflareAccess), !access.isEmpty { return true }
+        return canRefreshOAuth(provider: .cloudflare, store: store)
     }
 
     static func hasCloudflareRefreshToken() -> Bool {
-        readSecret(query: cfRefreshCredential) != nil
+        canRefreshOAuth(provider: .cloudflare)
     }
 
     static func clearCloudflareToken() {
-        SecItemDelete(cfCredential as CFDictionary)
-        SecItemDelete(cfRefreshCredential as CFDictionary)
-        UserDefaults.standard.removeObject(forKey: cfExpiresAtKey)
+        let store = KeychainCredentialStore()
+        _ = store.deleteSecret(for: .cloudflareAccess)
+        _ = store.deleteSecret(for: .cloudflareRefresh)
+        store.removeValue(for: cfExpiresAtKey)
+        store.removeValue(for: cfAuthModeKey)
     }
 
     static func saveCloudflareClientID(_ clientID: String) {
@@ -220,82 +558,63 @@ struct Analytics {
     }
 
     static func refreshCloudflareAccessToken() async throws -> String {
-        guard let refreshToken = readSecret(query: cfRefreshCredential), !refreshToken.isEmpty else {
-            throw AnalyticsError.rejected
+        try await refreshProviderAccessToken(
+            provider: .cloudflare,
+            clientID: cloudflareClientID(),
+            tokenURL: URL(string: "https://dash.cloudflare.com/oauth2/token")!
+        ) { req in
+            let (data, resp) = try await secureSession.data(for: req)
+            guard let http = resp as? HTTPURLResponse else { throw AnalyticsError.invalidData }
+            return (data, http)
         }
-        let clientID = cloudflareClientID()
-        guard !clientID.isEmpty else { throw AnalyticsError.rejected }
-
-        var req = URLRequest(url: URL(string: "https://dash.cloudflare.com/oauth2/token")!, timeoutInterval: 12)
-        req.httpMethod = "POST"
-        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        var comps = URLComponents()
-        comps.queryItems = [
-            URLQueryItem(name: "client_id", value: clientID),
-            URLQueryItem(name: "refresh_token", value: refreshToken),
-            URLQueryItem(name: "grant_type", value: "refresh_token")
-        ]
-        req.httpBody = comps.percentEncodedQuery?.data(using: .utf8)
-
-        let (data, resp) = try await secureSession.data(for: req)
-        guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
-            throw AnalyticsError.rejected
-        }
-        struct RefreshResponse: Decodable {
-            let access_token: String
-            let refresh_token: String?
-            let expires_in: Int?
-        }
-        let decoded = try JSONDecoder().decode(RefreshResponse.self, from: data)
-        _ = saveCloudflareTokens(accessToken: decoded.access_token, refreshToken: decoded.refresh_token, expiresIn: decoded.expires_in)
-        return decoded.access_token
     }
 
     static func validCloudflareAccessToken() async throws -> String {
-        let expiresAt = UserDefaults.standard.double(forKey: cfExpiresAtKey)
-        let isExpired = expiresAt > 0 && Date().timeIntervalSince1970 >= expiresAt
-        if !isExpired, let saved = readSecret(query: cfCredential), !saved.isEmpty {
-            return saved
+        try await validAccessToken(provider: .cloudflare) {
+            try await refreshCloudflareAccessToken()
         }
-        if hasCloudflareRefreshToken() {
-            return try await refreshCloudflareAccessToken()
-        }
-        if let saved = readSecret(query: cfCredential), !saved.isEmpty {
-            return saved
-        }
-        throw AnalyticsError.noCredentials
     }
 
     static func saveGoogleToken(_ token: String) -> Bool {
-        saveGoogleTokens(accessToken: token, refreshToken: nil, expiresIn: nil)
+        saveGoogleTokens(accessToken: token, refreshToken: nil, expiresIn: nil, authMode: .staticToken)
     }
 
-    static func saveGoogleTokens(accessToken: String, refreshToken: String?, expiresIn: Int?) -> Bool {
-        guard saveSecret(accessToken, query: gaCredential) else { return false }
-        if let refreshToken, !refreshToken.isEmpty {
-            _ = saveSecret(refreshToken, query: gaRefreshCredential)
+    static func saveGoogleTokens(
+        accessToken: String,
+        refreshToken: String?,
+        expiresIn: Int?,
+        authMode: CredentialAuthMode = .oauth
+    ) -> Bool {
+        do {
+            try saveProviderTokens(
+                provider: .google,
+                accessToken: accessToken,
+                refreshToken: refreshToken,
+                expiresIn: expiresIn,
+                authMode: authMode
+            )
+            return true
+        } catch {
+            return false
         }
-        if let expiresIn, expiresIn > 0 {
-            let expiry = Date().addingTimeInterval(TimeInterval(max(60, expiresIn - 120)))
-            UserDefaults.standard.set(expiry.timeIntervalSince1970, forKey: gaExpiresAtKey)
-        } else {
-            UserDefaults.standard.removeObject(forKey: gaExpiresAtKey)
-        }
-        return true
     }
 
     static func hasGoogleToken() -> Bool {
-        readSecret(query: gaCredential) != nil || readSecret(query: gaRefreshCredential) != nil
+        let store = KeychainCredentialStore()
+        if let access = store.readSecret(for: .googleAccess), !access.isEmpty { return true }
+        return canRefreshOAuth(provider: .google, store: store)
     }
 
     static func hasGoogleRefreshToken() -> Bool {
-        readSecret(query: gaRefreshCredential) != nil
+        canRefreshOAuth(provider: .google)
     }
 
     static func clearGoogleToken() {
-        SecItemDelete(gaCredential as CFDictionary)
-        SecItemDelete(gaRefreshCredential as CFDictionary)
-        UserDefaults.standard.removeObject(forKey: gaExpiresAtKey)
+        let store = KeychainCredentialStore()
+        _ = store.deleteSecret(for: .googleAccess)
+        _ = store.deleteSecret(for: .googleRefresh)
+        store.removeValue(for: gaExpiresAtKey)
+        store.removeValue(for: gaAuthModeKey)
     }
 
     static func saveGoogleClientID(_ clientID: String) {
@@ -311,76 +630,25 @@ struct Analytics {
     }
 
     static func refreshGoogleAccessToken() async throws -> String {
-        guard let refreshToken = readSecret(query: gaRefreshCredential), !refreshToken.isEmpty else {
-            throw AnalyticsError.rejected
+        try await refreshProviderAccessToken(
+            provider: .google,
+            clientID: googleClientID(),
+            tokenURL: URL(string: "https://oauth2.googleapis.com/token")!
+        ) { req in
+            let (data, resp) = try await secureSession.data(for: req)
+            guard let http = resp as? HTTPURLResponse else { throw AnalyticsError.invalidData }
+            return (data, http)
         }
-        let clientID = googleClientID()
-        guard !clientID.isEmpty else { throw AnalyticsError.rejected }
-
-        var req = URLRequest(url: URL(string: "https://oauth2.googleapis.com/token")!, timeoutInterval: 12)
-        req.httpMethod = "POST"
-        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        var comps = URLComponents()
-        comps.queryItems = [
-            URLQueryItem(name: "client_id", value: clientID),
-            URLQueryItem(name: "refresh_token", value: refreshToken),
-            URLQueryItem(name: "grant_type", value: "refresh_token")
-        ]
-        req.httpBody = comps.percentEncodedQuery?.data(using: .utf8)
-
-        let (data, resp) = try await secureSession.data(for: req)
-        guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
-            throw AnalyticsError.rejected
-        }
-        struct RefreshResponse: Decodable {
-            let access_token: String
-            let expires_in: Int?
-        }
-        let decoded = try JSONDecoder().decode(RefreshResponse.self, from: data)
-        _ = saveGoogleTokens(accessToken: decoded.access_token, refreshToken: nil, expiresIn: decoded.expires_in)
-        return decoded.access_token
     }
 
     static func validGoogleAccessToken() async throws -> String {
-        let expiresAt = UserDefaults.standard.double(forKey: gaExpiresAtKey)
-        let isExpired = expiresAt > 0 && Date().timeIntervalSince1970 >= expiresAt
-        if !isExpired, let saved = readSecret(query: gaCredential), !saved.isEmpty {
-            return saved
+        try await validAccessToken(provider: .google) {
+            try await refreshGoogleAccessToken()
         }
-        if hasGoogleRefreshToken() {
-            return try await refreshGoogleAccessToken()
-        }
-        if let saved = readSecret(query: gaCredential), !saved.isEmpty {
-            return saved
-        }
-        throw AnalyticsError.noCredentials
     }
 
-    private static func saveSecret(_ value: String, query: [String: Any]) -> Bool {
-        let data = Data(value.utf8)
-        let attrs: [String: Any] = [
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        ]
-        let status = SecItemUpdate(query as CFDictionary, attrs as CFDictionary)
-        if status == errSecSuccess { return true }
-        guard status == errSecItemNotFound else { return false }
-        var item = query
-        item[kSecValueData as String] = data
-        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
-    }
-
-    private static func readSecret(query: [String: Any]) -> String? {
-        var q = query
-        q[kSecReturnData as String] = true
-        var result: CFTypeRef?
-        guard SecItemCopyMatching(q as CFDictionary, &result) == errSecSuccess,
-              let data = result as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
-    }
-
-    // MARK: - Local Wrangler Fallback (Dev convenience)
+    #if DEBUG
+    // MARK: - Local Wrangler Fallback (Debug builds only)
 
     private static func wranglerToken() -> String? {
         let file = FileManager.default.homeDirectoryForCurrentUser
@@ -413,6 +681,7 @@ struct Analytics {
         process.waitUntilExit()
         guard process.terminationStatus == 0 else { throw AnalyticsError.noCredentials }
     }
+    #endif
 
     // MARK: - Cloudflare Auto-Discovery (Proves Ownership Automatically)
 
@@ -530,9 +799,12 @@ struct Analytics {
                 return try await discoverCloudflareSites(token: refreshed)
             }
         }
+        #if DEBUG
+        // RFO2: Local Wrangler fallback is strictly Debug-only so Release builds never inspect dev CLI credentials.
         if UserDefaults.standard.bool(forKey: "WebTickrUseLocalWrangler"), let local = wranglerToken(), !local.isEmpty {
             return try await discoverCloudflareSites(token: local)
         }
+        #endif
         throw AnalyticsError.noCredentials
     }
 
@@ -682,73 +954,121 @@ struct Analytics {
 
     // MARK: - Unified Multi-Provider Fetch
 
-    static func fetch(sites: [TrackedSite], previous: Snapshot?, now: Date = .now) async throws -> Snapshot {
+    // RFO2: Builds an error-annotated reading preserving same-day cached counts when available.
+    private static func errorReading(for site: TrackedSite, error: Error, previous: Snapshot?, now: Date) -> SiteReading {
+        let prior = previous.flatMap { calendar.isDate($0.day, inSameDayAs: now) ? $0.reading(for: site) : nil }
+        return SiteReading(
+            today: prior?.today ?? 0,
+            allTime: prior?.allTime ?? 0,
+            historyFrom: prior?.historyFrom,
+            fetched: now,
+            sourceLabel: site.source.displayName,
+            error: error.localizedDescription,
+            yesterday: prior?.yesterday,
+            dailyHistory: prior?.dailyHistory
+        )
+    }
+
+    // RFO2: Multi-provider fetch orchestrator that never swallows one provider's error when the other succeeds.
+    static func fetchMultiProvider(
+        sites: [TrackedSite],
+        previous: Snapshot?,
+        now: Date = .now,
+        fetchCloudflare: @Sendable ([TrackedSite], Snapshot?, Date) async throws -> [String: SiteReading],
+        fetchGoogle: @Sendable ([TrackedSite], Snapshot?, Date) async throws -> [String: SiteReading]
+    ) async throws -> Snapshot {
         let today = calendar.startOfDay(for: now)
         var readings: [String: SiteReading] = [:]
-        var anySucceeded = false
         var firstError: Error?
 
-        // 1. Group Cloudflare sites by Account ID
         let cfSites = sites.filter {
             if case .cloudflare = $0.source { return $0.isEnabled }
             return false
         }
         if !cfSites.isEmpty {
             do {
-                let cfResults = try await fetchCloudflareGroup(sites: cfSites, previous: previous, now: now)
+                let cfResults = try await fetchCloudflare(cfSites, previous, now)
                 for (k, v) in cfResults { readings[k] = v }
-                anySucceeded = true
             } catch {
-                firstError = error
+                firstError = firstError ?? error
+                for site in cfSites {
+                    readings[site.id.uuidString] = errorReading(for: site, error: error, previous: previous, now: now)
+                }
             }
         }
 
-        // 2. Fetch Google Analytics 4 sites
         let gaSites = sites.filter {
             if case .googleAnalytics = $0.source { return $0.isEnabled }
             return false
         }
         if !gaSites.isEmpty {
             do {
-                var gaToken = try await validGoogleAccessToken()
-                for site in gaSites {
-                    if case let .googleAnalytics(propertyId, _) = site.source {
-                        do {
-                            let reading = try await fetchGA4Reading(accessToken: gaToken, propertyId: propertyId, now: now)
-                            readings[site.id.uuidString] = reading
-                            anySucceeded = true
-                        } catch AnalyticsError.rejected where hasGoogleRefreshToken() {
-                            do {
-                                gaToken = try await refreshGoogleAccessToken()
-                                let reading = try await fetchGA4Reading(accessToken: gaToken, propertyId: propertyId, now: now)
-                                readings[site.id.uuidString] = reading
-                                anySucceeded = true
-                            } catch {
-                                firstError = firstError ?? error
-                                readings[site.id.uuidString] = SiteReading(
-                                    today: 0, allTime: 0, historyFrom: nil, fetched: now,
-                                    sourceLabel: "Google Analytics", error: error.localizedDescription
-                                )
-                            }
-                        } catch {
-                            firstError = firstError ?? error
-                            readings[site.id.uuidString] = SiteReading(
-                                today: 0, allTime: 0, historyFrom: nil, fetched: now,
-                                sourceLabel: "Google Analytics", error: error.localizedDescription
-                            )
-                        }
-                    }
-                }
+                let gaResults = try await fetchGoogle(gaSites, previous, now)
+                for (k, v) in gaResults { readings[k] = v }
             } catch {
                 firstError = firstError ?? error
+                for site in gaSites {
+                    readings[site.id.uuidString] = errorReading(for: site, error: error, previous: previous, now: now)
+                }
             }
         }
 
+        let anySucceeded = readings.values.contains { $0.error == nil }
         if !anySucceeded, let err = firstError {
             throw err
         }
 
         return Snapshot(day: today, fetched: now, readings: readings, visits: nil, historyFrom: nil, priorVisits: nil)
+    }
+
+    static func fetch(sites: [TrackedSite], previous: Snapshot?, now: Date = .now) async throws -> Snapshot {
+        try await fetchMultiProvider(
+            sites: sites,
+            previous: previous,
+            now: now,
+            fetchCloudflare: { cfSites, prev, timestamp in
+                try await fetchCloudflareGroup(sites: cfSites, previous: prev, now: timestamp)
+            },
+            fetchGoogle: { gaSites, prev, timestamp in
+                var gaToken = try await validGoogleAccessToken()
+                var results: [String: SiteReading] = [:]
+                var firstGAError: Error?
+                var terminalAuthError: Error?
+                for site in gaSites {
+                    if let terminalAuthError {
+                        results[site.id.uuidString] = errorReading(for: site, error: terminalAuthError, previous: prev, now: timestamp)
+                        continue
+                    }
+                    guard case let .googleAnalytics(propertyId, _) = site.source else { continue }
+                    do {
+                        results[site.id.uuidString] = try await fetchGA4Reading(accessToken: gaToken, propertyId: propertyId, now: timestamp)
+                    } catch AnalyticsError.rejected where hasGoogleRefreshToken() {
+                        do {
+                            gaToken = try await refreshGoogleAccessToken()
+                            results[site.id.uuidString] = try await fetchGA4Reading(accessToken: gaToken, propertyId: propertyId, now: timestamp)
+                        } catch {
+                            firstGAError = firstGAError ?? error
+                            if let ae = error as? AnalyticsError {
+                                switch ae {
+                                case .reauthRequired, .tokenPersistenceFailed:
+                                    terminalAuthError = ae
+                                default:
+                                    break
+                                }
+                            }
+                            results[site.id.uuidString] = errorReading(for: site, error: error, previous: prev, now: timestamp)
+                        }
+                    } catch {
+                        firstGAError = firstGAError ?? error
+                        results[site.id.uuidString] = errorReading(for: site, error: error, previous: prev, now: timestamp)
+                    }
+                }
+                if results.values.allSatisfy({ $0.error != nil }), let err = terminalAuthError ?? firstGAError {
+                    throw err
+                }
+                return results
+            }
+        )
     }
 
     private static func fetchCloudflareGroup(sites: [TrackedSite], previous: Snapshot?, now: Date) async throws -> [String: SiteReading] {
@@ -761,6 +1081,8 @@ struct Analytics {
                 return try await queryCloudflareSites(token: refreshed, sites: sites, previous: previous, now: now)
             }
         }
+        #if DEBUG
+        // RFO2: Wrangler CLI fallback is strictly Debug-only and excluded from Release builds.
         guard UserDefaults.standard.bool(forKey: "WebTickrUseLocalWrangler") else {
             throw AnalyticsError.noCredentials
         }
@@ -779,6 +1101,9 @@ struct Analytics {
             token = refreshed
         }
         return try await queryCloudflareSites(token: token, sites: sites, previous: previous, now: now)
+        #else
+        throw AnalyticsError.noCredentials
+        #endif
     }
 
     private static func queryCloudflareSites(token: String, sites: [TrackedSite], previous: Snapshot?, now: Date) async throws -> [String: SiteReading] {

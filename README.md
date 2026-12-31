@@ -44,4 +44,4 @@ To make a universal drag-to-Applications preview DMG, run:
 ./Scripts/package.sh
 ```
 
-For a public release, set `WEBTICKR_SIGNING_IDENTITY` to the name of an installed Developer ID Application identity and `WEBTICKR_NOTARY_PROFILE` to a configured `notarytool` Keychain profile before running the same script. The script submits the DMG to Apple and staples the ticket once Apple accepts it.
+For a public release, set `WEBTICKR_SIGNING_IDENTITY` to the name of an installed Developer ID Application identity and `WEBTICKR_NOTARY_PROFILE` to a configured `notarytool` Keychain profile before running the same script. The script submits the DMG to Apple and staples the ticket once Apple accepts it. See the [Notarization Checklist](docs/NOTARIZATION_CHECKLIST.md) for the full pre-release verification steps.

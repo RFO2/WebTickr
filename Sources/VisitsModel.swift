@@ -357,6 +357,36 @@ enum SiteDetector {
         }
     }
 
+    // RFO2: Produces actionable status text for fetch failures without collapsing auth/persistence errors.
+    nonisolated static func failureStatus(for error: Error, hasCachedSnapshot: Bool) -> String {
+        let prefix = hasCachedSnapshot ? "Cached · " : ""
+        if let analyticsError = error as? AnalyticsError {
+            switch analyticsError {
+            case .noCredentials:
+                return "\(prefix)Connect analytics in Settings"
+            case .rejected:
+                return "\(prefix)Check analytics token"
+            case let .reauthRequired(provider):
+                return "\(prefix)\(provider) sign-in required"
+            case let .tokenPersistenceFailed(provider):
+                return "\(prefix)Couldn't save \(provider) token"
+            case .invalidData:
+                return hasCachedSnapshot ? "\(prefix)Invalid analytics response" : "Counts unavailable"
+            case .noSitesFound:
+                return "\(prefix)No analytics sites found"
+            }
+        }
+        return hasCachedSnapshot ? "\(prefix)Counts unavailable" : "Counts unavailable"
+    }
+
+    // RFO2: Surfaces partial provider errors clearly even when another provider succeeds.
+    nonisolated static func successStatus(for snapshot: Snapshot) -> String {
+        if let partialError = snapshot.siteErrors.first {
+            return "Partial: \(partialError)"
+        }
+        return "Updated " + snapshot.fetched.formatted(.dateTime.hour().minute())
+    }
+
     func refresh() {
         guard !isRefreshing else { return }
         let activeSites = siteStore.enabledSites
@@ -387,7 +417,7 @@ enum SiteDetector {
 
                 withAnimation(.spring(response: 0.42, dampingFraction: 0.84)) {
                     snapshot = fresh
-                    status = "Updated " + fresh.fetched.formatted(.dateTime.hour().minute())
+                    status = Self.successStatus(for: fresh)
                     if !incomingDeltas.isEmpty {
                         recentDeltas = incomingDeltas
                     }
@@ -406,12 +436,8 @@ enum SiteDetector {
 
                 try? FileManager.default.createDirectory(at: Self.cache.deletingLastPathComponent(), withIntermediateDirectories: true)
                 if let bytes = try? JSONEncoder().encode(fresh) { try? bytes.write(to: Self.cache, options: .atomic) }
-            } catch AnalyticsError.noCredentials {
-                status = snapshot == nil ? "Connect analytics in Settings" : "Last check failed"
-            } catch AnalyticsError.rejected {
-                status = snapshot == nil ? "Check analytics token" : "Last check failed"
             } catch {
-                status = snapshot == nil ? "Counts unavailable" : "Last check failed"
+                status = Self.failureStatus(for: error, hasCachedSnapshot: snapshot != nil)
             }
         }
     }
